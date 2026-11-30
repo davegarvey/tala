@@ -1,5 +1,6 @@
 use crate::models::*;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -9,6 +10,20 @@ use std::{
 use uuid::Uuid;
 
 const PROJECT_STALE_AFTER: i64 = 30 * 24 * 60 * 60;
+const DAY: i64 = 24 * 60 * 60;
+/// Unregistered agents, and agents unseen for this long, are dormant.
+const AGENT_DORMANT_AFTER: i64 = 30 * DAY;
+/// Recorded request results are kept at least this long for retries.
+const REQUEST_RESULT_TTL: i64 = 7 * DAY;
+/// Durable wait events are kept at least this long for resuming waits.
+const WAIT_EVENT_TTL: i64 = 30 * DAY;
+/// Delay before an upgraded store's history becomes subject to retention.
+const RETENTION_GRACE: i64 = 7 * DAY;
+const RETENTION_STARTS_AT: &str = "retention.starts_at";
+const RETENTION_LAST_SWEEP: &str = "retention.last_sweep";
+const RETENTION_THREAD_BATCH: i64 = 100;
+const RETENTION_ROW_BATCH: i64 = 1000;
+const RETENTION_LONGEST_DAYS: i64 = 36_500;
 const THREAD_LIST_SNAPSHOT_TTL: i64 = 15 * 60;
 const THREAD_LIST_SNAPSHOT_LIMIT: usize = 8;
 const THREAD_LIST_SUMMARY_QUERY: &str =
@@ -255,7 +270,7 @@ pub struct Store {
     db: Connection,
 }
 /// The store schema version this binary migrates to and reads.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
@@ -271,6 +286,14 @@ impl Store {
                 "Use a matching Tala binary; do not delete the database.",
             ));
         }
+        // A store with no history yet needs no grace period before retention.
+        let has_history: bool = version > 0
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages')
+                   AND EXISTS(SELECT 1 FROM messages)",
+                [],
+                |r| r.get(0),
+            )?;
         if version == 1 {
             db.execute_batch(
                 "BEGIN IMMEDIATE;
@@ -500,6 +523,26 @@ COMMIT;")?;
                  COMMIT;",
             )?;
         }
+        if version < 7 {
+            let at = now();
+            let starts_at = if has_history {
+                at + RETENTION_GRACE
+            } else {
+                at
+            };
+            db.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE rpc_results ADD COLUMN created_at INTEGER NOT NULL DEFAULT {at};
+                 CREATE INDEX rpc_results_created ON rpc_results(created_at);
+                 CREATE INDEX agent_events_created ON agent_events(created_at);
+                 CREATE INDEX thread_summaries_latest ON thread_summaries(latest_message_at);
+                 CREATE INDEX participants_agent ON participants(agent);
+                 CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO settings(key,value) VALUES('{RETENTION_STARTS_AT}','{starts_at}');
+                 PRAGMA user_version=7;
+                 COMMIT;"
+            ))?;
+        }
         let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         if check != "ok" {
             return Err(Failure::new(
@@ -686,26 +729,39 @@ COMMIT;")?;
                 project,
                 after,
                 limit,
+                filter,
             } => {
                 bounds(*limit)?;
-                let mut stmt = tx.prepare("SELECT id FROM agents WHERE id>? ORDER BY id")?;
+                let mut stmt = tx.prepare("SELECT id FROM agents ORDER BY id")?;
                 let ids = stmt
-                    .query_map([after], |r| r.get::<_, String>(0))?
+                    .query_map([], |r| r.get::<_, String>(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let mut list = Vec::new();
+                let mut hidden_dormant = 0usize;
                 for id in ids {
                     let a = agent(&tx, &id)?;
-                    if project.as_ref().is_none_or(|p| &a.context.project == p) {
-                        list.push(a);
-                        if list.len() > *limit {
-                            break;
+                    if project.as_ref().is_some_and(|p| &a.context.project != p) {
+                        continue;
+                    }
+                    let included = match filter {
+                        AgentFilter::Current => !a.dormant,
+                        AgentFilter::Dormant => a.dormant,
+                        AgentFilter::All => true,
+                    };
+                    if !included {
+                        if *filter == AgentFilter::Current {
+                            hidden_dormant += 1;
                         }
+                        continue;
+                    }
+                    if id.as_str() > after.as_str() && list.len() <= *limit {
+                        list.push(a);
                     }
                 }
                 let more = list.len() > *limit;
                 list.truncate(*limit);
                 let next = list.last().map(|a| a.id.as_str()).unwrap_or(after);
-                json!({"next_after":next,"has_more":more,"agents":list})
+                json!({"next_after":next,"has_more":more,"agents":list,"hidden":{"dormant":hidden_dormant}})
             }
             Operation::ListProjects {
                 include_stale,
@@ -982,6 +1038,55 @@ COMMIT;")?;
                 json!({"running":true,"protocol_version":PROTOCOL_VERSION,"agents":tx.query_row("SELECT count(*) FROM agents",[],|r|r.get::<_,u64>(0))?,"messages":tx.query_row("SELECT count(*) FROM messages",[],|r|r.get::<_,u64>(0))?})
             }
             Operation::Stop => json!({"stopped":true}),
+            Operation::RetentionShow => json!({"retention":retention_report(&tx)?}),
+            Operation::RetentionSet {
+                thread_idle,
+                thread_max_age,
+                agent_expiry,
+            } => {
+                let changes = [
+                    (&RETENTION_WINDOWS[0], thread_idle),
+                    (&RETENTION_WINDOWS[1], thread_max_age),
+                    (&RETENTION_WINDOWS[2], agent_expiry),
+                ];
+                if changes.iter().all(|(_, value)| value.is_none()) {
+                    return Err(invalid("Give at least one retention window to change"));
+                }
+                for (window, value) in changes {
+                    let Some(value) = value else { continue };
+                    match parse_window(value)? {
+                        WindowSetting::Default => {
+                            tx.execute("DELETE FROM settings WHERE key=?", [window.key])?;
+                        }
+                        WindowSetting::Never => {
+                            set_setting(&tx, window.key, "never")?;
+                        }
+                        WindowSetting::Days(days) => {
+                            set_setting(&tx, window.key, &days.to_string())?;
+                        }
+                    }
+                }
+                // Run the next sweep's deletions and roll them back to count them.
+                tx.execute_batch("SAVEPOINT retention_preview")?;
+                let preview = (|| {
+                    let cutoffs = retention_cutoffs(&tx, now())?;
+                    let mut counts = RetentionCounts::default();
+                    expire_threads(&tx, &cutoffs, i64::MAX, &mut counts)?;
+                    expire_identities(&tx, &cutoffs, &mut counts)?;
+                    Ok::<_, Failure>(counts)
+                })();
+                tx.execute_batch("ROLLBACK TO retention_preview; RELEASE retention_preview")?;
+                let preview = preview?;
+                json!({
+                    "retention": retention_report(&tx)?,
+                    "next_sweep": {
+                        "threads": preview.threads,
+                        "messages": preview.messages,
+                        "projects": preview.projects,
+                        "agents": preview.agents,
+                    },
+                })
+            }
             Operation::NetworkOpen { .. }
             | Operation::NetworkExtend { .. }
             | Operation::NetworkClose
@@ -996,12 +1101,336 @@ COMMIT;")?;
         };
         if cache {
             tx.execute(
-                "INSERT INTO rpc_results(request_id,canonical,response) VALUES(?,?,?)",
-                params![rpc.request_id, canonical, encode(&result)?],
+                "INSERT INTO rpc_results(request_id,canonical,response,created_at) VALUES(?,?,?,?)",
+                params![rpc.request_id, canonical, encode(&result)?, now()],
             )?;
         }
         tx.commit()?;
         Ok((result, attention))
+    }
+}
+/// A user-configurable retention window.
+pub struct RetentionWindow {
+    pub name: &'static str,
+    key: &'static str,
+    pub default_days: i64,
+}
+/// Thread idle, thread maximum age and agent expiry, in that order.
+pub const RETENTION_WINDOWS: [RetentionWindow; 3] = [
+    RetentionWindow {
+        name: "thread_idle",
+        key: "retention.thread_idle_days",
+        default_days: 14,
+    },
+    RetentionWindow {
+        name: "thread_max_age",
+        key: "retention.thread_max_age_days",
+        default_days: 30,
+    },
+    RetentionWindow {
+        name: "agent_expiry",
+        key: "retention.agent_expiry_days",
+        default_days: 90,
+    },
+];
+enum WindowSetting {
+    Default,
+    Never,
+    Days(i64),
+}
+fn parse_window(value: &str) -> Result<WindowSetting> {
+    match value {
+        "default" => Ok(WindowSetting::Default),
+        "never" => Ok(WindowSetting::Never),
+        days => match days.parse::<i64>() {
+            Ok(days)
+                if (1..=RETENTION_LONGEST_DAYS).contains(&days)
+                    && days.to_string() == value =>
+            {
+                Ok(WindowSetting::Days(days))
+            }
+            _ => Err(invalid(format!(
+                "Retention window must be a whole number of days from 1 to {RETENTION_LONGEST_DAYS}, never or default"
+            ))),
+        },
+    }
+}
+fn setting(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM settings WHERE key=?", [key], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+fn set_setting(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+        params![key, value],
+    )?;
+    Ok(())
+}
+/// Effective days for a window, or None when it is set to never.
+fn window_days(db: &Connection, window: &RetentionWindow) -> Result<Option<i64>> {
+    Ok(match setting(db, window.key)?.as_deref() {
+        None => Some(window.default_days),
+        Some("never") => None,
+        Some(days) => Some(days.parse().map_err(|_| {
+            Failure::new(
+                "STORAGE_ERROR",
+                format!("Stored retention setting {} is invalid", window.name),
+                "Run tala retention set with a valid value.",
+            )
+        })?),
+    })
+}
+fn retention_starts_at(db: &Connection) -> Result<i64> {
+    Ok(setting(db, RETENTION_STARTS_AT)?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+/// Timestamps at or before which each retention rule applies; None disables it.
+struct RetentionCutoffs {
+    thread_idle: Option<i64>,
+    thread_max_age: Option<i64>,
+    agent_expiry: Option<i64>,
+    dormant: i64,
+}
+fn retention_cutoffs(db: &Connection, at: i64) -> Result<RetentionCutoffs> {
+    let started = at >= retention_starts_at(db)?;
+    let cutoff = |window: &RetentionWindow| -> Result<Option<i64>> {
+        Ok(window_days(db, window)?
+            .filter(|_| started)
+            .map(|days| at - days * DAY))
+    };
+    Ok(RetentionCutoffs {
+        thread_idle: cutoff(&RETENTION_WINDOWS[0])?,
+        thread_max_age: cutoff(&RETENTION_WINDOWS[1])?,
+        agent_expiry: cutoff(&RETENTION_WINDOWS[2])?,
+        dormant: at - AGENT_DORMANT_AFTER,
+    })
+}
+/// Rows deleted by retention.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionCounts {
+    pub threads: u64,
+    pub messages: u64,
+    pub projects: u64,
+    pub agents: u64,
+    pub request_results: u64,
+    pub wait_events: u64,
+}
+impl RetentionCounts {
+    pub fn add(&mut self, other: &Self) {
+        self.threads += other.threads;
+        self.messages += other.messages;
+        self.projects += other.projects;
+        self.agents += other.agents;
+        self.request_results += other.request_results;
+        self.wait_events += other.wait_events;
+    }
+}
+/// Deletes up to `limit` expired threads with their messages and dependent
+/// rows, clearing references to them from retained messages. Returns the
+/// number of threads deleted.
+fn expire_threads(
+    db: &Connection,
+    cutoffs: &RetentionCutoffs,
+    limit: i64,
+    counts: &mut RetentionCounts,
+) -> Result<i64> {
+    if cutoffs.thread_idle.is_none() && cutoffs.thread_max_age.is_none() {
+        return Ok(0);
+    }
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS retention_threads(thread TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS retention_messages(id INTEGER PRIMARY KEY);
+         DELETE FROM temp.retention_threads;
+         DELETE FROM temp.retention_messages;",
+    )?;
+    let threads = db.execute(
+        "INSERT INTO temp.retention_threads(thread)
+         SELECT s.thread FROM thread_summaries s
+         WHERE (?2 IS NOT NULL AND s.latest_message_at<=?2)
+            OR (?1 IS NOT NULL AND s.latest_message_at<=?1
+                AND NOT EXISTS(SELECT 1 FROM thread_unread u WHERE u.thread=s.thread)
+                AND NOT EXISTS(SELECT 1 FROM thread_open_requests r WHERE r.thread=s.thread)
+                AND NOT EXISTS(
+                  SELECT 1 FROM messages m JOIN board_deliveries d ON d.message=m.id
+                  WHERE m.thread=s.thread AND d.received_at IS NULL))
+         ORDER BY s.latest_message_at,s.thread
+         LIMIT ?3",
+        params![cutoffs.thread_idle, cutoffs.thread_max_age, limit],
+    )?;
+    if threads == 0 {
+        return Ok(0);
+    }
+    db.execute_batch(
+        "INSERT INTO temp.retention_messages(id)
+           SELECT id FROM messages WHERE thread IN (SELECT thread FROM temp.retention_threads);
+         UPDATE messages SET reply_to=NULL
+           WHERE reply_to IN (SELECT id FROM temp.retention_messages)
+             AND id NOT IN (SELECT id FROM temp.retention_messages);
+         UPDATE messages SET answered_by=NULL
+           WHERE answered_by IN (SELECT id FROM temp.retention_messages)
+             AND id NOT IN (SELECT id FROM temp.retention_messages);
+         UPDATE messages SET supersedes=NULL
+           WHERE supersedes IN (SELECT id FROM temp.retention_messages)
+             AND id NOT IN (SELECT id FROM temp.retention_messages);
+         DELETE FROM agent_events WHERE message IN (SELECT id FROM temp.retention_messages);
+         DELETE FROM board_deliveries WHERE message IN (SELECT id FROM temp.retention_messages);
+         DELETE FROM thread_open_requests WHERE message IN (SELECT id FROM temp.retention_messages);
+         DELETE FROM thread_handoff_grants WHERE grant_message IN (SELECT id FROM temp.retention_messages);
+         DELETE FROM participants WHERE thread IN (SELECT thread FROM temp.retention_threads);
+         DELETE FROM thread_list_snapshot_rows WHERE thread IN (SELECT thread FROM temp.retention_threads);
+         DELETE FROM thread_summaries WHERE thread IN (SELECT thread FROM temp.retention_threads);",
+    )?;
+    let messages = db.execute(
+        "DELETE FROM messages WHERE id IN (SELECT id FROM temp.retention_messages)",
+        [],
+    )?;
+    counts.threads += threads as u64;
+    counts.messages += messages as u64;
+    Ok(threads as i64)
+}
+/// Whether agent `a` may be deleted, apart from owning a project. ?1 is the
+/// agent-expiry cutoff and ?2 the dormancy cutoff.
+const AGENT_EXPIRABLE: &str = "a.last_seen<=?1 AND (a.active=0 OR a.last_seen<=?2)
+  AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.sender=a.id)
+  AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.recipient=a.id)
+  AND NOT EXISTS(SELECT 1 FROM participants x WHERE x.agent=a.id)
+  AND NOT EXISTS(SELECT 1 FROM board_deliveries x WHERE x.agent=a.id)
+  AND NOT EXISTS(SELECT 1 FROM thread_conversation_participants x WHERE x.agent=a.id)
+  AND NOT EXISTS(SELECT 1 FROM thread_handoff_grants x WHERE x.agent=a.id OR x.granted_by=a.id)
+  AND NOT EXISTS(SELECT 1 FROM thread_list_access x WHERE x.agent=a.id)
+  AND NOT EXISTS(SELECT 1 FROM thread_open_requests x WHERE x.agent=a.id OR x.counterpart=a.id)";
+/// Deletes expired projects, then expired agents that own no project.
+fn expire_identities(
+    db: &Connection,
+    cutoffs: &RetentionCutoffs,
+    counts: &mut RetentionCounts,
+) -> Result<()> {
+    let Some(agent_cutoff) = cutoffs.agent_expiry else {
+        return Ok(());
+    };
+    let projects = db.execute(
+        &format!(
+            "DELETE FROM projects WHERE project IN (
+               SELECT p.project FROM projects p
+               WHERE p.last_activity<=?1
+                 AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.project=p.project)
+                 AND NOT EXISTS(
+                   SELECT 1 FROM agents a
+                   WHERE json_extract(a.context,'$.project')=p.project
+                     AND NOT ({AGENT_EXPIRABLE})))"
+        ),
+        params![agent_cutoff, cutoffs.dormant],
+    )?;
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS retention_agents(id TEXT PRIMARY KEY);
+         DELETE FROM temp.retention_agents;",
+    )?;
+    let agents = db.execute(
+        &format!(
+            "INSERT INTO temp.retention_agents(id)
+             SELECT a.id FROM agents a
+             WHERE {AGENT_EXPIRABLE}
+               AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.owner_agent=a.id)"
+        ),
+        params![agent_cutoff, cutoffs.dormant],
+    )?;
+    if agents > 0 {
+        db.execute_batch(
+            "DELETE FROM agent_events WHERE agent IN (SELECT id FROM temp.retention_agents);
+             DELETE FROM thread_unread WHERE agent IN (SELECT id FROM temp.retention_agents);
+             DELETE FROM thread_list_cursors WHERE agent IN (SELECT id FROM temp.retention_agents);
+             DELETE FROM thread_list_snapshots WHERE agent IN (SELECT id FROM temp.retention_agents);
+             DELETE FROM agents WHERE id IN (SELECT id FROM temp.retention_agents);",
+        )?;
+    }
+    counts.projects += projects as u64;
+    counts.agents += agents as u64;
+    Ok(())
+}
+/// Deletes up to one batch each of expired request results, wait events and
+/// thread-list snapshots. Returns whether a batch was full.
+fn expire_bookkeeping(db: &Connection, at: i64, counts: &mut RetentionCounts) -> Result<bool> {
+    let results = db.execute(
+        "DELETE FROM rpc_results WHERE rowid IN (
+           SELECT rowid FROM rpc_results WHERE created_at<=? LIMIT ?)",
+        params![at - REQUEST_RESULT_TTL, RETENTION_ROW_BATCH],
+    )?;
+    let events = db.execute(
+        "DELETE FROM agent_events WHERE id IN (
+           SELECT id FROM agent_events WHERE created_at<=? LIMIT ?)",
+        params![at - WAIT_EVENT_TTL, RETENTION_ROW_BATCH],
+    )?;
+    let snapshots = db.execute(
+        "DELETE FROM thread_list_snapshots WHERE id IN (
+           SELECT id FROM thread_list_snapshots WHERE expires_at<=? LIMIT ?)",
+        params![at, RETENTION_ROW_BATCH],
+    )?;
+    counts.request_results += results as u64;
+    counts.wait_events += events as u64;
+    let full = RETENTION_ROW_BATCH as usize;
+    Ok(results == full || events == full || snapshots == full)
+}
+fn retention_report(db: &Connection) -> Result<Value> {
+    let mut report = serde_json::Map::new();
+    for window in &RETENTION_WINDOWS {
+        let value = match window_days(db, window)? {
+            Some(days) => json!(days),
+            None => json!("never"),
+        };
+        report.insert(
+            window.name.into(),
+            json!({"days": value, "default": setting(db, window.key)?.is_none()}),
+        );
+    }
+    let starts_at = retention_starts_at(db)?;
+    report.insert(
+        "fixed".into(),
+        json!({
+            "request_results_days": REQUEST_RESULT_TTL / DAY,
+            "wait_events_days": WAIT_EVENT_TTL / DAY,
+            "dormant_after_days": AGENT_DORMANT_AFTER / DAY,
+        }),
+    );
+    report.insert("starts_at".into(), json!(starts_at));
+    report.insert("started".into(), json!(now() >= starts_at));
+    let last_sweep = setting(db, RETENTION_LAST_SWEEP)?
+        .map(|v| decode::<Value>(&v))
+        .transpose()?;
+    report.insert("last_sweep".into(), json!(last_sweep));
+    Ok(Value::Object(report))
+}
+impl Store {
+    /// Runs one bounded retention transaction. Returns what it deleted and
+    /// whether more expired rows may remain.
+    pub fn retention_step(&mut self) -> Result<(RetentionCounts, bool)> {
+        let at = now();
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut counts = RetentionCounts::default();
+        let mut more = expire_bookkeeping(&tx, at, &mut counts)?;
+        let cutoffs = retention_cutoffs(&tx, at)?;
+        if expire_threads(&tx, &cutoffs, RETENTION_THREAD_BATCH, &mut counts)?
+            == RETENTION_THREAD_BATCH
+        {
+            more = true;
+        } else {
+            expire_identities(&tx, &cutoffs, &mut counts)?;
+        }
+        tx.commit()?;
+        Ok((counts, more))
+    }
+    /// Records a completed sweep for `tala retention show`.
+    pub fn record_sweep(&mut self, at: i64, counts: &RetentionCounts) -> Result<()> {
+        let mut value = serde_json::to_value(counts).map_err(|e| {
+            Failure::new("SERIALIZATION_ERROR", e.to_string(), "Inspect daemon.log.")
+        })?;
+        value["at"] = json!(at);
+        set_setting(&self.db, RETENTION_LAST_SWEEP, &value.to_string())
     }
 }
 /// Default age after which an unanswered request counts as stale.
@@ -1487,6 +1916,7 @@ fn agent(tx: &Transaction<'_>, id: &str) -> Result<Agent> {
         context: decode(&row.4)?,
         last_seen: row.5,
         active: row.6 && now() - row.5 < 300,
+        dormant: !row.6 || row.5 <= now() - AGENT_DORMANT_AFTER,
         listening: row.7 > now(),
     })
 }
@@ -4210,7 +4640,7 @@ mod tests {
                 .db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            SCHEMA_VERSION
         );
         assert_eq!(
             store
@@ -4259,7 +4689,7 @@ mod tests {
                 .db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            SCHEMA_VERSION
         );
         assert_eq!(
             store
@@ -4314,7 +4744,7 @@ mod tests {
                 .db
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            6
+            SCHEMA_VERSION
         );
         assert_eq!(
             store
@@ -4426,7 +4856,7 @@ mod tests {
                 .db
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            6
+            SCHEMA_VERSION
         );
         let direct: (String, Option<String>, u64, u64, String) = store
             .db
@@ -4660,7 +5090,7 @@ mod tests {
                 .db
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            6
+            SCHEMA_VERSION
         );
         for column in ["purpose", "purpose_updated_at"] {
             assert_eq!(
@@ -4677,5 +5107,548 @@ mod tests {
         }
         drop(store);
         assert!(Store::open(&temp.path().join("db")).is_ok());
+    }
+
+    /// Moves a thread's latest activity `days` into the past.
+    fn age_thread(store: &Store, thread: &str, days: i64) {
+        store
+            .db
+            .execute(
+                "UPDATE messages SET created_at=created_at-? WHERE thread=?",
+                params![days * DAY, thread],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE thread_summaries SET latest_message_at=latest_message_at-? WHERE thread=?",
+                params![days * DAY, thread],
+            )
+            .unwrap();
+    }
+    fn thread_of(store: &Store, id: u64) -> String {
+        store
+            .db
+            .query_row("SELECT thread FROM messages WHERE id=?", [id], |r| r.get(0))
+            .unwrap()
+    }
+    fn message_id(v: &Value) -> u64 {
+        v["message"]["id"].as_u64().unwrap()
+    }
+    fn notice(to: &str, key: &str) -> Operation {
+        let mut op = send(to, key);
+        if let Operation::Send { request, .. } = &mut op {
+            *request = false;
+        }
+        op
+    }
+    fn sweep(store: &mut Store) -> RetentionCounts {
+        let mut totals = RetentionCounts::default();
+        loop {
+            let (counts, more) = store.retention_step().unwrap();
+            totals.add(&counts);
+            if !more {
+                return totals;
+            }
+        }
+    }
+    fn thread_exists(store: &Store, thread: &str) -> bool {
+        store
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE thread=?)",
+                [thread],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    fn set_retention(
+        store: &mut Store,
+        idle: Option<&str>,
+        max_age: Option<&str>,
+        agents: Option<&str>,
+    ) -> Result<Value> {
+        store.execute(&rpc(
+            Operation::RetentionSet {
+                thread_idle: idle.map(Into::into),
+                thread_max_age: max_age.map(Into::into),
+                agent_expiry: agents.map(Into::into),
+            },
+            None,
+        ))
+    }
+    fn assert_foreign_keys(store: &Store) {
+        let violations: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
+    }
+    #[test]
+    fn retention_migration_keeps_history_and_starts_after_grace() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        let mut store = Store::open(&path).unwrap();
+        let starts: i64 = setting(&store.db, RETENTION_STARTS_AT)
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            starts <= now(),
+            "a new store applies retention from creation"
+        );
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let sent = store
+            .execute(&rpc(send(&b.agent, "k"), Some(a.clone())))
+            .unwrap();
+        let created: i64 = store
+            .db
+            .query_row("SELECT max(created_at) FROM rpc_results", [], |r| r.get(0))
+            .unwrap();
+        assert!(created > 0);
+        // Return the store to schema 6.
+        store
+            .db
+            .execute_batch(
+                "DROP INDEX rpc_results_created; DROP INDEX agent_events_created;
+                 DROP INDEX thread_summaries_latest; DROP INDEX participants_agent;
+                 ALTER TABLE rpc_results DROP COLUMN created_at;
+                 DROP TABLE settings; PRAGMA user_version=6;",
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let starts: i64 = retention_starts_at(&store.db).unwrap();
+        assert!(starts >= now() + RETENTION_GRACE - 60);
+        let results: i64 = store
+            .db
+            .query_row(
+                "SELECT count(*) FROM rpc_results WHERE created_at>=?",
+                [now() - 60],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(results > 0, "existing results are dated at the upgrade");
+        let thread = thread_of(&store, message_id(&sent));
+        age_thread(&store, &thread, 60);
+        assert_eq!(
+            sweep(&mut store).threads,
+            0,
+            "nothing expires during the grace period"
+        );
+        assert!(thread_exists(&store, &thread));
+        let report = store.execute(&rpc(Operation::RetentionShow, None)).unwrap();
+        assert_eq!(report["retention"]["started"], false);
+        assert_eq!(report["retention"]["starts_at"], starts);
+        // Grace period ends.
+        set_setting(&store.db, RETENTION_STARTS_AT, &(now() - 1).to_string()).unwrap();
+        assert_eq!(sweep(&mut store).threads, 1);
+        assert!(!thread_exists(&store, &thread));
+        assert_foreign_keys(&store);
+    }
+    #[test]
+    fn retention_expires_idle_and_abandoned_threads_but_keeps_live_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let thread = |store: &mut Store, key: &str, request: bool| {
+            let op = if request {
+                send(&b.agent, key)
+            } else {
+                notice(&b.agent, key)
+            };
+            let v = store.execute(&rpc(op, Some(a.clone()))).unwrap();
+            thread_of(store, message_id(&v))
+        };
+        let read_idle = thread(&mut store, "read-idle", false);
+        let unread = thread(&mut store, "unread", false);
+        let open = thread(&mut store, "open", true);
+        let abandoned = thread(&mut store, "abandoned", true);
+        let recent = thread(&mut store, "recent", false);
+        // b reads everything, then a new unread message arrives in `unread`.
+        store.execute(&rpc(inbox(false), Some(b.clone()))).unwrap();
+        let mut again = notice(&b.agent, "unread-2");
+        if let Operation::Send { thread: t, .. } = &mut again {
+            *t = Some(unread.clone());
+        }
+        store.execute(&rpc(again, Some(a.clone()))).unwrap();
+        // A long-running thread: started 60 days ago, latest message 2 days old.
+        store
+            .db
+            .execute(
+                "UPDATE messages SET created_at=created_at-? WHERE thread=?",
+                params![60 * DAY, recent],
+            )
+            .unwrap();
+        let mut follow = notice(&b.agent, "recent-2");
+        if let Operation::Send { thread: t, .. } = &mut follow {
+            *t = Some(recent.clone());
+        }
+        store.execute(&rpc(follow, Some(a.clone()))).unwrap();
+        age_thread(&store, &recent, 2);
+        age_thread(&store, &read_idle, 15);
+        age_thread(&store, &unread, 20);
+        age_thread(&store, &open, 20);
+        age_thread(&store, &abandoned, 31);
+
+        let counts = sweep(&mut store);
+        assert_eq!(counts.threads, 2);
+        assert!(!thread_exists(&store, &read_idle));
+        assert!(!thread_exists(&store, &abandoned));
+        for kept in [&unread, &open, &recent] {
+            assert!(thread_exists(&store, kept), "{kept} was deleted");
+        }
+        assert_foreign_keys(&store);
+        let history = store.execute(&rpc(
+            Operation::History {
+                thread: read_idle.clone(),
+                after: 0,
+                limit: 50,
+            },
+            Some(a.clone()),
+        ));
+        assert!(history.is_err() || history.unwrap()["messages"].as_array().unwrap().is_empty());
+        let listed = store
+            .execute(&rpc(
+                Operation::ListThreads {
+                    cursor: None,
+                    limit: 50,
+                },
+                Some(a.clone()),
+            ))
+            .unwrap()
+            .to_string();
+        assert!(!listed.contains(&read_idle) && !listed.contains(&abandoned));
+        assert!(listed.contains(&unread));
+
+        // Never disables both thread rules.
+        set_retention(&mut store, Some("never"), Some("never"), None).unwrap();
+        age_thread(&store, &unread, 400);
+        assert_eq!(sweep(&mut store).threads, 0);
+        assert!(thread_exists(&store, &unread));
+    }
+    #[test]
+    fn retention_keeps_a_completion_whose_answer_thread_expired() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let sender = register(&mut store, "sender");
+        let recipient = register(&mut store, "recipient");
+        let request = store
+            .execute(&rpc(
+                send(&recipient.agent, "request"),
+                Some(sender.clone()),
+            ))
+            .unwrap();
+        let answer = store
+            .execute(&rpc(
+                notice(&sender.agent, "answer"),
+                Some(recipient.clone()),
+            ))
+            .unwrap();
+        store
+            .execute(&rpc(
+                Operation::CompleteRequest {
+                    message: message_id(&request),
+                    answered_by: message_id(&answer),
+                },
+                Some(recipient.clone()),
+            ))
+            .unwrap();
+        store
+            .execute(&rpc(inbox(false), Some(sender.clone())))
+            .unwrap();
+        store
+            .execute(&rpc(inbox(false), Some(recipient.clone())))
+            .unwrap();
+        let answer_thread = thread_of(&store, message_id(&answer));
+        age_thread(&store, &answer_thread, 15);
+        assert_eq!(sweep(&mut store).threads, 1);
+        let (answered_by, cancelled): (Option<u64>, bool) = store
+            .db
+            .query_row(
+                "SELECT answered_by,cancelled FROM messages WHERE id=?",
+                [message_id(&request)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(answered_by, None);
+        assert!(!cancelled);
+        assert_foreign_keys(&store);
+    }
+    #[test]
+    fn retention_expires_board_threads_with_their_deliveries() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let posted = store
+            .execute(&rpc(post("board note"), Some(a.clone())))
+            .unwrap();
+        let thread = thread_of(&store, message_id(&posted));
+        let shape: (Option<String>, Option<String>) = store
+            .db
+            .query_row(
+                "SELECT project,recipient FROM messages WHERE id=?",
+                [message_id(&posted)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(shape, (Some("/test/project".into()), None));
+        // A reply is delivered to the post's author, who has not read it, so
+        // the idle rule keeps the thread until the maximum age.
+        store
+            .execute(&rpc(reply(message_id(&posted), "noted"), Some(b.clone())))
+            .unwrap();
+        age_thread(&store, &thread, 20);
+        assert_eq!(sweep(&mut store).threads, 0);
+        age_thread(&store, &thread, 11);
+        assert_eq!(sweep(&mut store).threads, 1);
+        let deliveries: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM board_deliveries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(deliveries, 0);
+        assert_foreign_keys(&store);
+    }
+    #[test]
+    fn retention_expires_dormant_agents_and_empty_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let sent = store
+            .execute(&rpc(send(&b.agent, "k"), Some(a.clone())))
+            .unwrap();
+        let thread = thread_of(&store, message_id(&sent));
+        store
+            .db
+            .execute("UPDATE agents SET last_seen=last_seen-?", [100 * DAY])
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE projects SET last_activity=last_activity-?",
+                [100 * DAY],
+            )
+            .unwrap();
+        // With thread maximum age `never`, retained history keeps both agents.
+        set_retention(&mut store, Some("never"), Some("never"), None).unwrap();
+        let counts = sweep(&mut store);
+        assert_eq!((counts.agents, counts.projects), (0, 0));
+        // Once the thread expires, the project and both agents follow.
+        set_retention(&mut store, Some("default"), Some("default"), None).unwrap();
+        age_thread(&store, &thread, 100);
+        let counts = sweep(&mut store);
+        assert_eq!((counts.threads, counts.projects, counts.agents), (1, 1, 2));
+        assert_foreign_keys(&store);
+        let error = store.execute(&rpc(Operation::Whoami, Some(a))).unwrap_err();
+        assert_eq!(error.code, "IDENTITY_ERROR");
+        let c = register(&mut store, "c");
+        let owner: String = store
+            .db
+            .query_row("SELECT owner_agent FROM projects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owner, c.agent);
+    }
+    #[test]
+    fn retention_keeps_an_agent_that_owns_a_live_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let owner = register(&mut store, "owner");
+        let _peer = register(&mut store, "peer");
+        store
+            .db
+            .execute(
+                "UPDATE agents SET last_seen=last_seen-? WHERE id=?",
+                params![100 * DAY, owner.agent],
+            )
+            .unwrap();
+        let counts = sweep(&mut store);
+        assert_eq!((counts.projects, counts.agents), (0, 0));
+    }
+    #[test]
+    fn retention_expires_bookkeeping_on_fixed_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let original = rpc(send(&b.agent, "k"), Some(a.clone()));
+        let first = store.execute(&original).unwrap();
+        // A retry within the window replays the original result.
+        assert_eq!(store.execute(&original).unwrap(), first);
+        store
+            .db
+            .execute("UPDATE rpc_results SET created_at=created_at-?", [8 * DAY])
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE agent_events SET created_at=created_at-?",
+                [31 * DAY],
+            )
+            .unwrap();
+        let events: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM agent_events", [], |r| r.get(0))
+            .unwrap();
+        let counts = sweep(&mut store);
+        assert!(counts.request_results >= 1);
+        assert_eq!(counts.wait_events, events as u64);
+        // After expiry the request ID is new; the message key still deduplicates.
+        let again = store.execute(&original).unwrap();
+        assert_eq!(message_id(&again), message_id(&first));
+        assert_foreign_keys(&store);
+    }
+    #[test]
+    fn retention_settings_validate_reset_and_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let shown = store.execute(&rpc(Operation::RetentionShow, None)).unwrap();
+        assert_eq!(
+            shown["retention"]["thread_idle"],
+            json!({"days": 14, "default": true})
+        );
+        assert_eq!(
+            shown["retention"]["thread_max_age"],
+            json!({"days": 30, "default": true})
+        );
+        assert_eq!(
+            shown["retention"]["agent_expiry"],
+            json!({"days": 90, "default": true})
+        );
+        assert!(shown["retention"]["last_sweep"].is_null());
+        for invalid in ["0", "-1", "07", "1.5", "forever", "36501"] {
+            let error = set_retention(&mut store, None, Some(invalid), None).unwrap_err();
+            assert_eq!(error.code, "INVALID_OPERATION", "{invalid}");
+        }
+        assert_eq!(
+            set_retention(&mut store, None, None, None)
+                .unwrap_err()
+                .code,
+            "INVALID_OPERATION"
+        );
+        // A partly invalid change leaves every setting unchanged.
+        assert!(set_retention(&mut store, Some("5"), Some("0"), None).is_err());
+        assert_eq!(setting(&store.db, RETENTION_WINDOWS[0].key).unwrap(), None);
+
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let sent = store
+            .execute(&rpc(send(&b.agent, "k"), Some(a.clone())))
+            .unwrap();
+        let thread = thread_of(&store, message_id(&sent));
+        age_thread(&store, &thread, 8);
+        let set = set_retention(&mut store, None, Some("7"), Some("never")).unwrap();
+        assert_eq!(
+            set["retention"]["thread_max_age"],
+            json!({"days": 7, "default": false})
+        );
+        assert_eq!(
+            set["retention"]["agent_expiry"],
+            json!({"days": "never", "default": false})
+        );
+        assert_eq!(set["next_sweep"]["threads"], 1);
+        assert_eq!(set["next_sweep"]["messages"], 1);
+        assert!(
+            thread_exists(&store, &thread),
+            "the preview deletes nothing"
+        );
+        let reset = set_retention(&mut store, None, Some("default"), Some("default")).unwrap();
+        assert_eq!(
+            reset["retention"]["thread_max_age"],
+            json!({"days": 30, "default": true})
+        );
+        assert_eq!(reset["next_sweep"]["threads"], 0);
+        store
+            .record_sweep(
+                now(),
+                &RetentionCounts {
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let shown = store.execute(&rpc(Operation::RetentionShow, None)).unwrap();
+        assert_eq!(shown["retention"]["last_sweep"]["threads"], 2);
+    }
+    #[test]
+    fn agents_hide_dormant_by_default_and_count_them_across_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let mut creds = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            creds.push(register(&mut store, name));
+        }
+        let mut ids: Vec<String> = creds.iter().map(|c| c.agent.clone()).collect();
+        ids.sort();
+        // The second and fourth IDs are dormant: one aged, one unregistered.
+        store
+            .db
+            .execute(
+                "UPDATE agents SET last_seen=last_seen-? WHERE id=?",
+                params![31 * DAY, ids[1]],
+            )
+            .unwrap();
+        store
+            .db
+            .execute("UPDATE agents SET active=0 WHERE id=?", [&ids[3]])
+            .unwrap();
+        let list = |store: &mut Store, filter: AgentFilter, after: &str, limit: usize| {
+            store
+                .execute(&rpc(
+                    Operation::Agents {
+                        project: None,
+                        after: after.into(),
+                        limit,
+                        filter,
+                    },
+                    None,
+                ))
+                .unwrap()
+        };
+        let names = |v: &Value| -> Vec<String> {
+            v["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let first = list(&mut store, AgentFilter::Current, "", 1);
+        assert_eq!(names(&first), vec![ids[0].clone()]);
+        assert_eq!(first["has_more"], true);
+        assert_eq!(first["hidden"]["dormant"], 2);
+        let second = list(&mut store, AgentFilter::Current, &ids[0], 1);
+        assert_eq!(names(&second), vec![ids[2].clone()]);
+        assert_eq!(second["has_more"], false);
+        assert_eq!(second["hidden"]["dormant"], 2);
+        let dormant = list(&mut store, AgentFilter::Dormant, "", 50);
+        assert_eq!(names(&dormant), vec![ids[1].clone(), ids[3].clone()]);
+        assert!(dormant["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["dormant"] == true));
+        assert_eq!(dormant["hidden"]["dormant"], 0);
+        assert_eq!(names(&list(&mut store, AgentFilter::All, "", 50)), ids);
+        // Acting again makes a time-dormant agent current; unregistered stays dormant.
+        let aged = creds.iter().find(|c| c.agent == ids[1]).unwrap().clone();
+        store.execute(&rpc(Operation::Whoami, Some(aged))).unwrap();
+        let current = list(&mut store, AgentFilter::Current, "", 50);
+        assert_eq!(
+            names(&current),
+            vec![ids[0].clone(), ids[1].clone(), ids[2].clone()]
+        );
+        assert_eq!(current["hidden"]["dormant"], 1);
     }
 }

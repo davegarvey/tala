@@ -69,7 +69,7 @@ Migration 6→7 adds `rpc_results.created_at INTEGER NOT NULL DEFAULT <migration
 
 ### 6. Dormancy is derived and fixed
 
-`dormant = active = 0 OR last_seen <= now − 30 days`, computed at read time, with a constant `AGENT_DORMANT_AFTER` mirroring `PROJECT_STALE_AFTER`. The agents operation gains a `current|dormant|all` filter, records gain `dormant: bool`, and `hidden_dormant` counts omitted agents across the whole table. Authenticated operations already update `last_seen`, so a time-dormant agent becomes current again when it acts. Dormancy only hides; deletion follows the separate agent-expiry window. It is not configurable because it changes only a default listing.
+`dormant = active = 0 OR last_seen <= now − 30 days`, computed at read time, with a constant `AGENT_DORMANT_AFTER` mirroring `PROJECT_STALE_AFTER`. The agents operation gains a `current|dormant|all` filter, records gain `dormant: bool`, and `hidden.dormant` counts omitted agents across every page, mirroring `hidden` in `project list`. Authenticated operations already update `last_seen`, so a time-dormant agent becomes current again when it acts. Dormancy only hides; deletion follows the separate agent-expiry window. It is not configurable because it changes only a default listing.
 
 ### 7. Configurable windows stored in the database
 
@@ -96,7 +96,7 @@ Migration 6→7 records `retention_starts_at = migration time + 7 days` in the s
 
 ### 10. Background sweep
 
-A spawned task runs 60 seconds after daemon start and every 6 hours. It reads the settings, selects expired rows and deletes in batches of at most 1,000 rows (threads count as their messages) per transaction, so it never holds the write lock for long. After each run it records the time and counts in the settings table and logs them to `daemon.log`; failures are logged and retried next interval. Selection queries are shared with `retention set`'s preview.
+A spawned task runs 60 seconds after daemon start and every 6 hours. It reads the settings, selects expired rows and deletes in bounded transactions of at most 100 threads, or 1,000 rows of each bookkeeping table, so it never holds the write lock for long. After each run it records the time and counts in the settings table and logs them to `daemon.log`; failures are logged and retried next interval. Selection queries are shared with `retention set`'s preview.
 
 ### 11. Version bumps
 
@@ -108,7 +108,7 @@ New operations change the wire contract: `PROTOCOL_VERSION` 12→13. Schema 6→
 - [Upgrade deletes old conversations] → 7-day grace period, reported by `retention show` and in the release notes.
 - [A thread is deleted with unread messages] → only by the maximum-age ceiling, after 30 days without a message, when its recipient has evidently stopped reading.
 - [A long-idle agent's handle stops working] → only after 90 days of dormancy; registering again is cheap and the old identity had no retained history.
-- [A harness scans `tala agents` for a long-idle peer] → `hidden_dormant` and the text hint name `--all`; exact-ID addressing is unchanged until expiry.
+- [A harness scans `tala agents` for a long-idle peer] → `hidden.dormant` and the text hint name `--all`; exact-ID addressing is unchanged until expiry.
 - [Any local process can change retention] → loopback only, consistent with the existing trust boundary; the response states what will be deleted.
 - [A suspended client retries a request after more than 7 days] → treated as new; sends remain deduplicated by message key.
 - [Board threads or cross-thread references have shapes the deletion does not expect] → task 2.1 verifies stored shapes with fixtures before the deletion is written, and tests check `PRAGMA foreign_key_check`.

@@ -75,7 +75,7 @@ The system SHALL expose init, register, update-purpose, rename, unregister, whoa
 
 #### Scenario: Agents list defaults
 - **WHEN** an agent runs `tala agents`
-- **THEN** the result omits dormant agents, includes `hidden_dormant` with their count, and in text output names the commands that include them
+- **THEN** the result omits dormant agents, includes `hidden.dormant` with their count, and in text output names the commands that include them
 
 #### Scenario: Agents list overrides
 - **WHEN** an agent runs `tala agents --dormant` or `tala agents --all`

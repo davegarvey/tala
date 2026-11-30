@@ -53,7 +53,7 @@ Messages and requests in JSON output SHALL include `age_seconds` computed by the
 - **THEN** its `age_seconds` is approximately 5400
 
 ### Requirement: Background wait notifications do not acknowledge
-`tala wait` SHALL monitor unread inbox messages using a non-consuming read, including direct replies and board replies delivered to the agent. It SHALL advance its inbox notification cursor only through events returned to the caller and SHALL leave inbox receipt state unchanged. Continuation commands SHALL carry separate inbox and board cursors; replaying an older inbox cursor MAY repeat an event but SHALL NOT hide it or mark it received. Wait SHALL also return durable request lifecycle and delivery-overdue events using an identity-bound event cursor.
+`tala wait` SHALL monitor unread inbox messages using a non-consuming read, including direct replies and board replies delivered to the agent. It SHALL advance its inbox notification cursor only through events returned to the caller and SHALL leave inbox receipt state unchanged. Continuation commands SHALL carry separate inbox and board cursors; replaying an older inbox cursor MAY repeat an event but SHALL NOT hide it or mark it received. Wait SHALL also return durable request lifecycle and delivery-overdue events using an identity-bound event cursor. Retention MAY delete events older than 30 days and messages in expired threads; a cursor that precedes deleted events SHALL continue from the retained events after it.
 
 #### Scenario: Wait preserves unread receipts while returning request events
 - **WHEN** an acceptance, decline, deadline, supersession or delivery-overdue event occurs while the sender is waiting
@@ -61,7 +61,7 @@ Messages and requests in JSON output SHALL include `age_seconds` computed by the
 
 #### Scenario: Resume after restart
 - **WHEN** a wait resumes from an earlier event cursor after daemon restart
-- **THEN** every unreturned durable event remains available in cursor order
+- **THEN** every unreturned durable event that retention has not expired remains available in cursor order
 
 #### Scenario: Replaying an older event cursor
 - **WHEN** a caller repeats a wait using an older event cursor
@@ -74,7 +74,7 @@ Messages and requests in JSON output SHALL include `age_seconds` computed by the
 #### Scenario: Lost wait output can safely replay
 - **WHEN** an agent resumes with an earlier inbox cursor after losing a wait result
 - **THEN** the notification may repeat
-- **AND** the message remains available until explicitly consumed
+- **AND** the message remains available until explicitly consumed or its thread expires
 
 
 ### Requirement: Overdue delivery alerts reflect recipient state

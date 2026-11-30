@@ -11,6 +11,79 @@ use std::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
+/// Delay before the first retention sweep after the daemon starts.
+const SWEEP_DELAY: u64 = 60;
+/// Interval between retention sweeps.
+const SWEEP_INTERVAL: u64 = 6 * 60 * 60;
+
+/// Returns the sweep delay and interval in seconds. Debug builds accept
+/// `TALA_TEST_RETENTION_SECONDS` so tests need not wait.
+fn sweep_timing() -> (u64, u64) {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("TALA_TEST_RETENTION_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return (seconds, seconds);
+    }
+    (SWEEP_DELAY, SWEEP_INTERVAL)
+}
+
+/// Runs the retention sweep periodically until the daemon stops. Failures are
+/// logged and retried at the next interval; client requests are unaffected
+/// because each step holds the store only for one bounded transaction.
+async fn sweep_loop(store: Arc<Mutex<Option<Store>>>) {
+    let (delay, interval) = sweep_timing();
+    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+    loop {
+        let shared = store.clone();
+        match tokio::task::spawn_blocking(move || sweep(&shared)).await {
+            Ok(Ok(Some(counts))) => eprintln!(
+                "Retention sweep deleted {} thread(s), {} message(s), {} project(s), {} agent(s), {} request result(s) and {} wait event(s)",
+                counts.threads,
+                counts.messages,
+                counts.projects,
+                counts.agents,
+                counts.request_results,
+                counts.wait_events
+            ),
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => eprintln!("Retention sweep failed: {e}"),
+            Err(e) => eprintln!("Retention sweep failed: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+    }
+}
+
+/// Runs bounded retention steps until nothing expired remains. Returns `None`
+/// once the daemon has closed the store.
+fn sweep(store: &Mutex<Option<Store>>) -> Result<Option<store::RetentionCounts>> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TALA_TEST_RETENTION_FAIL").is_some() {
+        return Err(Failure::new(
+            "STORAGE_ERROR",
+            "Injected retention failure",
+            "Inspect daemon.log.",
+        ));
+    }
+    let mut totals = store::RetentionCounts::default();
+    let at = store::now();
+    loop {
+        let mut guard = store.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(db) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let (counts, more) = db.retention_step()?;
+        totals.add(&counts);
+        if !more {
+            db.record_sweep(at, &totals)?;
+            return Ok(Some(totals));
+        }
+        drop(guard);
+        std::thread::yield_now();
+    }
+}
+
 /// Lock generation for current clients. Older releases used `startup.lock`.
 pub const STARTUP_LOCK_FILE: &str = "startup-v2.lock";
 
@@ -117,6 +190,7 @@ pub async fn run() -> Result<()> {
     // Restores an unexpired network window; loopback service never depends on it.
     state.network.start(&state).await;
     let storage = state.store.clone();
+    let sweeper = tokio::spawn(sweep_loop(state.store.clone()));
     let app = api::router(state);
     eprintln!(
         "Tala daemon {} started on localhost:{}",
@@ -131,6 +205,7 @@ pub async fn run() -> Result<()> {
         }
         #[cfg(not(unix))]{tokio::select!{_ = rx.changed()=>{}, _ = tokio::signal::ctrl_c()=>{}}}
     }).await;
+    sweeper.abort();
     // Stop treats the lifetime lock as proof that this instance has exited, so
     // close SQLite before releasing it. Windows keeps a file in use while any
     // handle is open, and background tasks may still hold the shared state.
