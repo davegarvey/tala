@@ -2,38 +2,40 @@
 
 ## Why
 
-Tala keeps everything forever. On a working home after a few weeks of use, the store holds 1,794 idempotency records that no client will ever replay, 65 agent identities of which 60 are still listed as active, and 5 agents unseen for over 30 days. None of this is a storage problem yet (the database is about 12 MB), but two things degrade with time: `tala agents` buries the few live peers among abandoned eval and one-off identities, and internal bookkeeping tables grow without bound. There is also no way to remove a finished project's conversations when a user deliberately wants them gone.
+Tala is a communication bridge for coordination that is happening now, not a record. Agents that need to keep something should commit it to the repository or store it elsewhere. Tala nevertheless keeps everything forever. On a working home after a few weeks of use, the store held 1,794 idempotency records that no client will ever replay, 65 agent identities of which 60 were still listed as active, and 5 agents unseen for over 30 days. The database is only about 12 MB, but `tala agents` buries the few live peers among abandoned eval and one-off identities, every table grows without bound, and keeping old conversations invites agents to treat Tala as storage.
 
-Conversation history is the record agents and people return to, so the remedy must not delete it implicitly. This change separates three kinds of data and treats each differently: internal bookkeeping expires automatically, dormant identities are hidden but kept, and conversation history is deleted only by an explicit, previewable, local command.
+This change makes Tala forget what coordination no longer needs. Conversations expire automatically once idle, with a hard ceiling on age, and dormant identities are hidden and later deleted. Defaults suit present-tense coordination; a user who wants to keep data longer can lengthen or disable each window.
 
 ## What Changes
 
-- The daemon expires idempotency results after a bounded retry window (7 days) and durable wait events after 30 days, in the background, without any setting. Neither is history that agents read.
-- `tala agents` hides dormant agents by default: those that have unregistered or have not been seen for 30 days. It reports how many were hidden and accepts `--dormant` and `--all`, mirroring `tala project list`. Dormant agents keep their identity, inbox and history, and remain addressable by exact ID; any authenticated activity makes them current again.
-- New `tala project purge <project>` permanently deletes the conversations of a **closed** project. It runs only against the local loopback daemon, needs no agent identity, defaults to a dry run that reports what would be deleted, and deletes only with `--confirm`. Threads that include messages from other projects are kept and reported.
-- The daemon refuses purge when the request arrives over a network window or the home is connected to a remote daemon.
-- Protocol version and SQLite schema version are bumped for the new operations and the retention timestamps.
+- **BREAKING (behaviour)**: the daemon deletes conversation threads automatically. A thread expires 14 days after its last message unless it still has unread messages or open requests, and in every case 30 days after its last message. History and search return only retained threads.
+- Dormant agents (unregistered, or unseen for 30 days) are hidden from `tala agents` by default, which reports how many it hid and accepts `--dormant` and `--all`, mirroring `tala project list`. A dormant agent unseen for 90 days, with no retained messages and owning no retained project, is deleted; its handle stops working. A project record expires with its last agents.
+- Internal bookkeeping expires on fixed windows: request results after 7 days and durable wait events after 30 days.
+- A new `tala retention` command group shows the windows and the last sweep (`tala retention show`) and changes them (`tala retention set`). Each of the three user-facing windows (thread idle, thread maximum age, agent expiry) accepts a number of days, `never` or `default`. Settings are stored in the home's database, so they apply whichever binary starts the daemon. Changing them is accepted only on the host's loopback listener.
+- To avoid surprise deletion on upgrade, conversation and agent expiry begins 7 days after a store is upgraded; `tala retention show` reports when.
+- `tala guide` states that Tala is not storage and describes the retention windows.
+- Protocol version 12→13 and SQLite schema version 6→7.
 
-No setting enables automatic deletion of conversations; that is explicitly out of scope.
+The manual `project purge` command from the earlier draft of this change is dropped: automatic expiry makes it largely redundant, and it carried most of the design's complexity.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `data-retention`: what Tala retains indefinitely, what it expires automatically and on what schedule, and the explicit, local-only purge of a closed project's conversations.
+- `data-retention`: what Tala expires, when, the configurable windows, the background sweep and the upgrade grace period.
 
 ### Modified Capabilities
 
-- `agent-identity`: discovery distinguishes dormant from current agents, and the default listing hides dormant ones.
-- `agent-cli`: the command surface gains `project purge`; `agents` gains `--dormant` and `--all`.
-- `project-lifecycle`: the history-preservation requirement is amended so explicit purge is the single exception.
-- `durable-daemon`: idempotent retries are guaranteed within a stated window rather than indefinitely; protocol and schema versions advance.
+- `agent-identity`: discovery distinguishes dormant from current agents and hides dormant ones by default; identities, including pre-handle identities, are subject to expiry.
+- `agent-cli`: the command surface gains `retention show|set`; `agents` gains `--dormant` and `--all`.
+- `project-lifecycle`: closing and staleness still delete nothing, but retention may.
+- `durable-daemon`: protocol and schema versions advance.
 
 ## Impact
 
-- `src/store.rs`: schema migration 6→7 (`rpc_results.created_at`), retention sweep, dormant filtering in the agents operation, purge operation.
-- `src/daemon.rs`: periodic retention sweep alongside existing deadline evaluation.
-- `src/api.rs`, `src/models.rs`: new loopback-only `ProjectPurge` operation, `PROTOCOL_VERSION` 12→13.
-- `src/cli.rs`: `project purge`, `agents --dormant|--all`, text rendering, error codes.
-- `tala guide`: identity topic mentions dormancy.
-- Running harnesses: `tala agents` output now omits dormant agents by default and adds `hidden_dormant`. Upgrading requires `tala stop` with the old binary because the protocol changes.
+- `src/store.rs`: schema migration 6→7 (`rpc_results.created_at`, a settings table), retention selection and sweep, dormant filtering in the agents operation, retention operations.
+- `src/daemon.rs`: periodic retention sweep.
+- `src/api.rs`, `src/models.rs`: `RetentionShow` and `RetentionSet` operations, a loopback-only predicate, `PROTOCOL_VERSION` 12→13.
+- `src/cli.rs`: `retention show|set`, `agents --dormant|--all`, text rendering, error codes.
+- `tala guide`: retention and dormancy.
+- Running harnesses: old threads disappear from history, and `tala agents` omits dormant agents by default. Upgrading requires `tala stop` with the old binary because the protocol changes. Released as `feat!:`.

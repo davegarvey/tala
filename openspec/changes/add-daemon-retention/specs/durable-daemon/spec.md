@@ -3,11 +3,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Thread-list protocol and storage versions match
-The CLI and daemon SHALL use protocol version 13 for lifecycle coordination, thread listing, request decisions, durable wait events, network-window operations, dormant-agent listing and project purge. The daemon SHALL migrate SQLite schema version 6 to version 7 transactionally while preserving existing identities, messages, and receipts, and SHALL reject incompatible protocol versions before mutation.
+The CLI and daemon SHALL use protocol version 13 for lifecycle coordination, thread listing, request decisions, durable wait events, network-window operations, dormant-agent listing and retention settings. The daemon SHALL migrate SQLite schema version 6 to version 7 transactionally while preserving existing identities, messages, and receipts, and SHALL reject incompatible protocol versions before mutation.
 
 #### Scenario: Existing database upgrades in place
 - **WHEN** protocol 13 opens a schema version 6 database
-- **THEN** it adds request-result timestamps transactionally without replacing identity, message or receipt rows
+- **THEN** it adds request-result timestamps, retention settings and the retention start time transactionally without replacing identity, message or receipt rows
 
 #### Scenario: Incompatible pre-list daemon
 - **WHEN** a protocol 12 CLI contacts a protocol 13 daemon or vice versa
