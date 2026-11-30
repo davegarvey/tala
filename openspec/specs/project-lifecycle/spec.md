@@ -1,7 +1,7 @@
 # project-lifecycle Specification
 
 ## Purpose
-Gives each canonical repository project a durable lifecycle so agents can find current work quickly while preserving access to older project history.
+Gives each canonical repository project a lifecycle so agents can find current work quickly. Closing and staleness only hide projects from the default overview; data retention, not the lifecycle, decides when project history is deleted.
 
 ## Requirements
 
@@ -55,8 +55,12 @@ Tala SHALL provide a server-wide project overview that lists open, non-stale pro
 - **THEN** Tala includes open, stale and closed projects with their status and last activity
 
 ### Requirement: Project lifecycle preserves history
-Closing or staleness SHALL NOT delete or hide project history, messages, agent identities, direct threads or board posts from explicit history and search operations.
+Closing or staleness SHALL NOT delete or hide project history, messages, agent identities, direct threads or board posts from explicit history and search operations. Data retention MAY delete them, and the project record, according to its windows, whether the project is open or closed.
 
 #### Scenario: Read history for a closed project
 - **WHEN** an agent explicitly opens an existing thread or searches messages associated with a closed project
-- **THEN** Tala returns the history subject to the existing visibility rules
+- **THEN** Tala returns the retained history subject to the existing visibility rules
+
+#### Scenario: Closing does not shorten retention
+- **WHEN** an owner closes a project
+- **THEN** its threads expire on the same windows as those of an open project

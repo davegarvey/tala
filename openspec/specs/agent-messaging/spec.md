@@ -87,7 +87,7 @@ The system SHALL return only the selected agent inbox. Consumption SHALL atomica
 - **THEN** each unread message is consumed at most once and other agent inboxes are unchanged
 
 ### Requirement: Retry and restart durability
-Every send SHALL include an idempotency key scoped to sender; without an explicit key it SHALL derive from sender, routing and content. Derived keys SHALL deduplicate identical sends within 10 minutes; explicit keys SHALL deduplicate without a window. Matching retries SHALL return the original message marked duplicate; changed routing, metadata or content under one explicit key SHALL fail as conflict. Durable deduplication SHALL survive restart.
+Every send SHALL include an idempotency key scoped to sender; without an explicit key it SHALL derive from sender, routing and content. Derived keys SHALL deduplicate identical sends within 10 minutes; explicit keys SHALL deduplicate for as long as the original message is retained. Matching retries SHALL return the original message marked duplicate; changed routing, metadata or content under one explicit key SHALL fail as conflict. Durable deduplication SHALL survive restart.
 
 #### Scenario: Key conflict
 - **WHEN** one explicit key is reused with another recipient

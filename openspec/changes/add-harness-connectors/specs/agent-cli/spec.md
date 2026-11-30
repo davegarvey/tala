@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Complete clean command surface
-The system SHALL expose init, register, update-purpose, rename, unregister, whoami, agents, project (with list, close and reopen), send, inbox, wait, reply, accept, decline, complete, post, board, history, search, pending, resolve, handoff, guide, status, stop, network (with open, extend, close, rotate-token, status, connect and disconnect), connector (with list, install, remove, check and hook), and SHALL return the attention summary when run with no subcommand. Retired session commands and aliases, including `list-projects`, `close-project`, `reopen-project`, `enable-network`, `disable-network`, `connect-remote` and `disconnect-remote`, SHALL be absent.
+The system SHALL expose init, register, update-purpose, rename, unregister, whoami, agents, project (with list, close, reopen), retention (with show and set), send, inbox, wait, reply, accept, decline, complete, post, board, history, search, pending, resolve, handoff, guide, status, stop, ui, network (with open, extend, close, rotate-token, status, connect and disconnect), connector (with list, install, remove, check and hook), and SHALL return the attention summary when run with no subcommand. Retired session commands and aliases, including `list-projects`, `close-project`, `reopen-project`, `enable-network`, `disable-network`, `connect-remote` and `disconnect-remote`, SHALL be absent.
 
 #### Scenario: Accept or decline through the CLI
 - **WHEN** the recipient runs `tala accept <id>` or `tala decline <id>`
@@ -17,9 +17,11 @@ The system SHALL expose init, register, update-purpose, rename, unregister, whoa
 - **WHEN** an agent runs --help
 - **THEN** the new surface is listed and use/session/check/listen are absent
 - **AND** rename is listed
+- **AND** ui is listed as a top-level command
 - **AND** network commands appear only under `tala network`
 - **AND** help points agents to `tala guide` for the quickstart
 - **AND** project commands appear only under `tala project`
+- **AND** retention commands appear only under `tala retention`
 - **AND** connector commands appear only under `tala connector`
 
 #### Scenario: Bare invocation
@@ -71,6 +73,27 @@ The system SHALL expose init, register, update-purpose, rename, unregister, whoa
 - **WHEN** an agent registers successfully
 - **THEN** registration output includes `data.next` with `tala guide listening`
 - **AND** human-readable registration output prints that next command without repeating the private handle
+
+#### Scenario: Agents list defaults
+- **WHEN** an agent runs `tala agents`
+- **THEN** the result omits dormant agents, includes `hidden.dormant` with their count, and in text output names the commands that include them
+
+#### Scenario: Agents list overrides
+- **WHEN** an agent runs `tala agents --dormant` or `tala agents --all`
+- **THEN** `--dormant` lists only dormant agents, `--all` lists every agent, and each agent reports its `dormant` status
+
+#### Scenario: Show retention settings
+- **WHEN** an agent runs `tala retention show` without `--agent` or `TALA_AGENT`
+- **THEN** Tala returns the effective retention windows, their sources, the expiry start time and the last sweep result
+
+#### Scenario: Change retention settings
+- **WHEN** a user runs `tala retention set --thread-idle=<days|never|default>`, `--thread-max-age=<days|never|default>` or `--agent-expiry=<days|never|default>`
+- **THEN** Tala stores the given windows, leaves the others unchanged and reports the new settings with the numbers of threads and agents the next sweep would delete
+- **AND** it requires no `--agent` or `TALA_AGENT`
+
+#### Scenario: Retention set without options
+- **WHEN** a user runs `tala retention set` with no window option
+- **THEN** Tala fails with a usage error and exit code 2
 
 ### Requirement: Agent integration
 Init SHALL generate versioned generic agent instructions and OpenCode integrations when present, preserve customized documents unless refresh is explicit, and support check and dry-run. Instructions SHALL require distinct per-session registration, keeping the private handle out of project files and shared environment, checking `tala` at work boundaries, CLI-only messaging and retention of user authorization boundaries. Init SHALL not install harness hooks or change harness configuration; only explicit `tala connector install` and `tala connector remove` commands SHALL change harness configuration.

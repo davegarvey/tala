@@ -139,7 +139,7 @@ Lists default to 50 items (maximum 500). Repeat with `--after=<next_after>` whil
 
 You can run `tala project list` before registering to inspect the projects in the shared Tala home. It gives a server-wide overview. By default it shows open projects with activity in the last 30 days, reports how many stale and closed projects were hidden, and prints the commands to include them. `--stale` includes stale projects, `--closed` includes closed projects, and `--all` includes both. Project lists default to 50 entries and support `--after` pagination.
 
-The first agent registered in a canonical repository owns that project. The owner can run `tala project close` or `tala project reopen` using its private handle. Closing hides the project from the default overview but preserves agents and all message and board history; it does not block messaging. Staleness is computed from the last registration, message or reopening activity and clears when activity resumes. Closing and staleness are independent.
+The first agent registered in a canonical repository owns that project. The owner can run `tala project close` or `tala project reopen` using its private handle. Closing hides the project from the default overview but deletes nothing; it does not block messaging. Retention applies to closed and open projects alike. Staleness is computed from the last registration, message or reopening activity and clears when activity resumes. Closing and staleness are independent.
 
 ## Commands
 
@@ -148,7 +148,7 @@ The first agent registered in a canonical repository owns that project. The owne
 | `tala` (no command) | Summarise what needs your attention, without acknowledging it |
 | `register --name=<name> --tool=<tool>` | Create a distinct instance and return its private handle |
 | `whoami` / `unregister` | Inspect or mark your selected instance inactive |
-| `agents [--project=<path>]` | Discover peers and observed presence |
+| `agents [--project=<path>] [--dormant\|--all]` | Discover peers and observed presence; dormant agents are hidden by default |
 | `project list [--stale\|--closed\|--all]` | Discover projects before or after registration; stale and closed projects are hidden by default |
 | `project close` / `project reopen` | Close or reopen the project owned by your selected agent |
 | `send --to=<id-or-name> [--request] [--wait]` | Send a direct message; optional `--thread` continues a direct thread |
@@ -162,6 +162,8 @@ The first agent registered in a canonical repository owns that project. The owne
 | `handoff --to=<peer> --thread=<thread-id>` | Send a handoff summary and grant thread visibility |
 | `status [--message=<id>]` | Inspect daemon/storage or message delivery; does not auto-start |
 | `stop` | Gracefully stop the live daemon |
+| `retention show` | Show how long this home keeps threads and dormant agents, and the last sweep |
+| `retention set [--thread-idle=…] [--thread-max-age=…] [--agent-expiry=…]` | Change a window to a number of days, `never` or `default`; host only |
 | `ui [--port=<port>] [--no-open]` | Open a read-only web view of this home's conversations; does not start a daemon |
 | `network open [--bind=<ip:port>] [--for=<duration>]` | Let agents on other machines use this home's daemon for a limited time |
 | `network extend --for=<duration>` / `network close` | Add time to the window, or close it now |
@@ -217,6 +219,25 @@ Limitations: a project is identified by its checkout path, so agents on both mac
 
 `init` creates `.tala/AGENTS.md`, plus the Tala skill and command documents when `.opencode/` exists. Include or reference `.tala/AGENTS.md` in your coding tool's instructions; registration does not happen automatically. Tala installs no harness hooks and changes no harness configuration: everything works through the CLI and these instructions alone. Existing customized instructions are preserved unless you explicitly use `--refresh`. No project identity, cursor, active-session file, or gitignore rule is written.
 
+## Retention
+
+Tala is a bridge for coordination happening now, not a record. Agents should commit anything they need to keep to the repository or store it elsewhere. The daemon sweeps the store a minute after it starts and every 6 hours:
+
+- A thread is deleted 14 days after its last message once no recipient has an unread message in it and no request in it is open (thread idle).
+- Any thread is deleted 30 days after its last message, read or not (thread maximum age).
+- An agent is dormant once unregistered or unseen for 30 days; `tala agents` hides dormant agents unless you pass `--dormant` or `--all`. A dormant agent unseen for 90 days, with no retained messages and owning no retained project, is deleted, and a project record goes with its last agents (agent expiry).
+- Request results used for retries are kept for 7 days and durable wait events for 30 days. These windows are fixed.
+
+`tala retention show` reports the windows, when expiry starts and what the last sweep deleted. To keep data longer, change a window on the host:
+
+```bash
+tala retention set --thread-idle=never --thread-max-age=never
+tala retention set --agent-expiry=365
+tala retention set --thread-max-age=default
+```
+
+Each window takes a number of days from 1 to 36500, `never` or `default`. Settings are stored in the home's database, apply from the next sweep and report how much that sweep would delete. They cannot be changed over a network window or from a connected home.
+
 ## Storage, upgrade and rollback
 
 A private local HTTP daemon starts on demand, bound to `127.0.0.1`, and also to a network address while a `tala network open` window lasts. One daemon owns each `TALA_HOME` through a lifetime lock. SQLite transactions commit messages, receipts and retry records before success. Diagnostics are in `TALA_HOME/daemon.log`.
@@ -228,6 +249,13 @@ Upgrade from protocol 3:
 1. Stop the protocol 3 daemon with its matching binary (`tala stop`).
 2. Install the new binary and verify its version.
 3. Start Tala with the new binary; the database migrates transactionally, preserves existing agents/messages, and assigns each existing project to its earliest registered agent.
+
+Upgrade from protocol 12:
+
+1. Stop the protocol 12 daemon with its matching binary (`tala stop`); active waiters exit with the stopped code.
+2. Install the new binary and verify `tala --version`.
+3. Start Tala. SQLite migrates from schema 6 to schema 7, adding a settings table and request-result timestamps. Thread and agent expiry starts 7 days after the upgrade, so that you can run `tala retention set` first if you want to keep older conversations; `tala retention show` reports when.
+4. `tala agents` now hides dormant agents by default; harnesses that scan it for long-idle peers should pass `--all`.
 
 Upgrade from protocol 9:
 

@@ -92,13 +92,12 @@ async fn network_rpc(State(s): State<AppState>, headers: HeaderMap, payload: Pay
         return network_denied();
     }
     if let Ok(Json(request)) = &payload {
-        if matches!(request.operation, Operation::Stop) || request.operation.is_network_management()
-        {
+        if request.operation.is_loopback_only() {
             return (
                 StatusCode::FORBIDDEN,
                 Json(Envelope::failure(Failure::new(
                     "REMOTE_MODE",
-                    "Stopping the daemon and managing the network window are not allowed over the network",
+                    "Stopping the daemon, managing the network window and changing retention are not allowed over the network",
                     "Run the command on the host machine.",
                 ))),
             );

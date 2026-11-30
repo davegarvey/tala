@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Every error code with its retry class, meaning and default next command.
 /// Retry classes: `safe` (repeat as is), `same_key` (repeat with the same
@@ -380,6 +380,7 @@ pub struct Agent {
     pub context: Context,
     pub last_seen: i64,
     pub active: bool,
+    pub dormant: bool,
     pub listening: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -464,6 +465,8 @@ pub enum Operation {
         project: Option<String>,
         after: String,
         limit: usize,
+        #[serde(default)]
+        filter: AgentFilter,
     },
     ListProjects {
         include_stale: bool,
@@ -570,6 +573,24 @@ pub enum Operation {
     NetworkRotateToken,
     /// Report the window. Loopback only.
     NetworkStatus,
+    /// Report retention windows and the last sweep. Needs no identity.
+    RetentionShow,
+    /// Change retention windows. Loopback only; needs no identity. Each
+    /// value is a number of days, `never` or `default`.
+    RetentionSet {
+        thread_idle: Option<String>,
+        thread_max_age: Option<String>,
+        agent_expiry: Option<String>,
+    },
+}
+/// Which agents a listing includes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentFilter {
+    #[default]
+    Current,
+    Dormant,
+    All,
 }
 impl Operation {
     /// Operations the daemon handles itself rather than the store.
@@ -582,6 +603,10 @@ impl Operation {
                 | Self::NetworkRotateToken
                 | Self::NetworkStatus
         )
+    }
+    /// Operations refused when they arrive through a network window.
+    pub fn is_loopback_only(&self) -> bool {
+        matches!(self, Self::Stop | Self::RetentionSet { .. }) || self.is_network_management()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

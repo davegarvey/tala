@@ -1985,6 +1985,22 @@ fn new_help_rejects_old_surface() {
         help.lines().any(|l| l.trim_start().starts_with("ui ")),
         "ui is a top-level command"
     );
+    assert!(help
+        .lines()
+        .any(|l| l.trim_start().starts_with("retention ")));
+    let retention_help = Command::new(bin())
+        .args(["retention", "--help"])
+        .output()
+        .unwrap();
+    let retention_help = String::from_utf8(retention_help.stdout).unwrap();
+    for sub in ["show", "set"] {
+        assert!(
+            retention_help
+                .lines()
+                .any(|l| l.trim_start().starts_with(&format!("{sub} "))),
+            "{retention_help}"
+        );
+    }
     for cmd in ["use", "session", "check", "listen", "discover"] {
         h.error(&h.a, None, &[cmd], "USAGE_ERROR");
     }
@@ -4566,7 +4582,7 @@ fn network(h: &Harness, args: &[&str]) -> Value {
 
 fn rpc_over_network(address: &str, token: &str, op: &str) -> String {
     let body = format!(
-        r#"{{"protocol_version":12,"request_id":"net-{op}","credential":null,"operation":{{"op":"{op}","bind":"127.0.0.1:0","seconds":60}}}}"#
+        r#"{{"protocol_version":13,"request_id":"net-{op}","credential":null,"operation":{{"op":"{op}","bind":"127.0.0.1:0","seconds":60}}}}"#
     );
     tls_request(
         address,
@@ -4708,10 +4724,27 @@ Connection: close
     );
 
     // Management and stop are refused over the network.
-    for op in ["network_open", "network_close", "stop"] {
+    for op in ["network_open", "network_close", "stop", "retention_set"] {
         let response = rpc_over_network(&address, &token, op);
         assert!(response.contains("REMOTE_MODE"), "{op}: {response}");
     }
+    let response = rpc_over_network(&address, &token, "retention_show");
+    assert!(response.contains(r#""ok":true"#), "{response}");
+    assert_eq!(
+        host.ok(&host.a, None, &["retention", "show"])["retention"]["thread_idle"]["default"],
+        true,
+        "a refused change leaves settings unchanged"
+    );
+    assert_eq!(
+        client.ok(&client.b, None, &["retention", "show"])["retention"]["thread_idle"]["days"],
+        14
+    );
+    client.error(
+        &client.b,
+        None,
+        &["retention", "set", "--thread-idle=5"],
+        "REMOTE_MODE",
+    );
     let response = tls_request(
         &address,
         "GET /health HTTP/1.1\r\nHost: tala\r\nConnection: close\r\n\r\n",
@@ -5032,7 +5065,7 @@ fn ui_refuses_unusable_homes() {
     h.error(&h.a, None, &["ui", "--no-open"], "DATABASE_VERSION");
     {
         let db = rusqlite::Connection::open(h.home.join("tala.sqlite3")).unwrap();
-        db.execute_batch("PRAGMA user_version=6").unwrap();
+        db.execute_batch("PRAGMA user_version=7").unwrap();
     }
 
     std::fs::write(
@@ -5041,6 +5074,202 @@ fn ui_refuses_unusable_homes() {
     )
     .unwrap();
     let remote = h.error(&h.a, None, &["ui", "--no-open"], "REMOTE_MODE");
+    let retention = h.error(
+        &h.a,
+        None,
+        &["retention", "set", "--thread-idle=5"],
+        "REMOTE_MODE",
+    );
+    assert!(retention["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("host"));
     assert!(remote["error"]["hint"].as_str().unwrap().contains("host"));
     std::fs::remove_file(h.home.join("remote.json")).unwrap();
+}
+
+#[test]
+fn agents_hide_dormant_agents_by_default_in_both_formats() {
+    let h = Harness::new();
+    let live = h.register(&h.a, "live");
+    let gone = h.register(&h.a, "gone");
+    h.ok(&h.a, Some(&gone), &["unregister"]);
+
+    let current = h.ok(&h.a, None, &["agents"]);
+    let ids: Vec<&str> = current["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [live.id.as_str()]);
+    assert_eq!(current["agents"][0]["dormant"], false);
+    assert_eq!(current["hidden"]["dormant"], 1);
+
+    let dormant = h.ok(&h.a, None, &["agents", "--dormant"]);
+    assert_eq!(dormant["agents"][0]["id"], gone.id);
+    assert_eq!(dormant["agents"][0]["dormant"], true);
+    assert_eq!(dormant["agents"].as_array().unwrap().len(), 1);
+    let all = h.ok(&h.a, None, &["agents", "--all"]);
+    assert_eq!(all["agents"].as_array().unwrap().len(), 2);
+    assert_eq!(all["hidden"]["dormant"], 0);
+    h.error(&h.a, None, &["agents", "--dormant", "--all"], "USAGE_ERROR");
+
+    let text = h.raw(&h.a, None, &["agents", "--format=text"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("1 dormant agent(s) hidden"), "{text}");
+    assert!(text.contains("tala agents --dormant (or --all)"), "{text}");
+    assert!(!text.contains(&gone.id), "{text}");
+    let text = h.raw(&h.a, None, &["agents", "--all", "--format=text"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("dormant"), "{text}");
+    assert!(text.contains(&gone.id), "{text}");
+    assert!(!text.contains("hidden"), "{text}");
+}
+
+#[test]
+fn retention_show_and_set_change_windows_without_identity() {
+    let h = Harness::new();
+    let shown = h.ok(&h.a, None, &["retention", "show"]);
+    assert_eq!(
+        shown["retention"]["thread_idle"],
+        json!({"days": 14, "default": true})
+    );
+    assert_eq!(shown["retention"]["fixed"]["request_results_days"], 7);
+    assert!(shown["retention"]["last_sweep"].is_null());
+
+    let set = h.ok(
+        &h.a,
+        None,
+        &[
+            "retention",
+            "set",
+            "--thread-max-age=365",
+            "--agent-expiry=never",
+        ],
+    );
+    assert_eq!(
+        set["retention"]["thread_max_age"],
+        json!({"days": 365, "default": false})
+    );
+    assert_eq!(
+        set["retention"]["agent_expiry"],
+        json!({"days": "never", "default": false})
+    );
+    assert_eq!(set["next_sweep"]["threads"], 0);
+    let text = h.raw(&h.a, None, &["retention", "show", "--format=text"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Thread idle: 14 days (default)"), "{text}");
+    assert!(text.contains("Thread maximum age: 365 days"), "{text}");
+    assert!(text.contains("Agent expiry: never"), "{text}");
+
+    let reset = h.ok(&h.a, None, &["retention", "set", "--agent-expiry=default"]);
+    assert_eq!(
+        reset["retention"]["agent_expiry"],
+        json!({"days": 90, "default": true})
+    );
+    for args in [
+        vec!["retention", "set"],
+        vec!["retention", "set", "--thread-idle=0"],
+        vec!["retention", "set", "--thread-idle=forever"],
+    ] {
+        let o = h.raw(&h.a, None, &args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+    }
+    assert_eq!(
+        h.ok(&h.a, None, &["retention", "show"])["retention"]["thread_idle"]["default"],
+        true
+    );
+}
+
+#[test]
+fn daemon_sweeps_retention_in_the_background() {
+    let h = Harness::new();
+    let run = |args: &[&str], agent: Option<&Ident>| {
+        let o = h
+            .command(&h.a, agent, args)
+            .env("TALA_TEST_RETENTION_SECONDS", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["data"].clone()
+    };
+    let a = h.register(&h.a, "a");
+    let b = h.register(&h.a, "b");
+    h.ok(&h.a, None, &["stop"]);
+    let sent = run(&["send", "--to", &b.id, "old news"], Some(&a));
+    let thread = sent["message"]["thread_id"].as_str().unwrap().to_string();
+    {
+        let db = rusqlite::Connection::open(h.home.join("tala.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE thread_summaries SET latest_message_at=latest_message_at-31*86400 WHERE thread=?",
+            [&thread],
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let shown = run(&["retention", "show"], None);
+        if shown["retention"]["last_sweep"]["threads"].as_u64() == Some(1) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no sweep recorded: {shown}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let log = std::fs::read_to_string(h.home.join("daemon.log")).unwrap();
+    assert!(log.contains("Retention sweep deleted 1 thread(s)"), "{log}");
+
+    // A changed window applies at the next sweep without a restart.
+    let kept = run(&["send", "--to", &b.id, "newer"], Some(&a));
+    let kept = kept["message"]["thread_id"].as_str().unwrap().to_string();
+    {
+        let db = rusqlite::Connection::open(h.home.join("tala.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE thread_summaries SET latest_message_at=latest_message_at-3*86400 WHERE thread=?",
+            [&kept],
+        )
+        .unwrap();
+    }
+    run(&["retention", "set", "--thread-max-age=2"], None);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let db = rusqlite::Connection::open(h.home.join("tala.sqlite3")).unwrap();
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM messages WHERE thread=?",
+                [&kept],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "changed window not applied");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn failed_retention_sweep_is_logged_and_clients_continue() {
+    let h = Harness::new();
+    let a = h.register(&h.a, "a");
+    h.ok(&h.a, None, &["stop"]);
+    let o = h
+        .command(&h.a, Some(&a), &["whoami"])
+        .env("TALA_TEST_RETENTION_SECONDS", "1")
+        .env("TALA_TEST_RETENTION_FAIL", "1")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let log = std::fs::read_to_string(h.home.join("daemon.log")).unwrap_or_default();
+        if log.contains("Retention sweep failed") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no failure logged: {log}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    h.ok(&h.a, Some(&a), &["whoami"]);
+    assert!(h.ok(&h.a, None, &["retention", "show"])["retention"]["last_sweep"].is_null());
 }

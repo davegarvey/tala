@@ -30,6 +30,8 @@ The manual `project purge` command from the earlier draft of this change is drop
 - `agent-cli`: the command surface gains `retention show|set`; `agents` gains `--dormant` and `--all`.
 - `project-lifecycle`: closing and staleness still delete nothing, but retention may.
 - `durable-daemon`: protocol and schema versions advance.
+- `agent-messaging`: explicit send keys deduplicate only while the original message is retained.
+- `agent-attention`: wait events and unread messages remain available only until retention expires them.
 
 ## Impact
 

@@ -146,10 +146,14 @@ pub enum Commands {
     },
     /// Show your selected identity and project context
     Whoami,
-    /// Find registered peers, with observed presence and exact IDs
+    /// Find registered peers, with observed presence and exact IDs; dormant agents are hidden by default
     Agents {
         #[arg(long)]
         project: Option<PathBuf>,
+        #[arg(long, conflicts_with = "all", help = "List only dormant agents")]
+        dormant: bool,
+        #[arg(long, help = "Include dormant agents")]
+        all: bool,
         #[arg(long, default_value = "")]
         after: String,
         #[arg(long,default_value_t=50,value_parser=limit)]
@@ -159,6 +163,11 @@ pub enum Commands {
     Project {
         #[command(subcommand)]
         command: ProjectCommand,
+    },
+    /// Show or change how long this home keeps threads and dormant agents
+    Retention {
+        #[command(subcommand)]
+        command: RetentionCommand,
     },
     /// Send to an explicit recipient; --wait consumes only its correlated reply
     Send {
@@ -436,6 +445,49 @@ pub enum NetworkCommand {
     },
     /// Return this home to its own local daemon
     Disconnect,
+}
+/// Retention subcommands.
+#[derive(Subcommand)]
+pub enum RetentionCommand {
+    /// Show retention windows, when expiry starts and the last sweep
+    Show,
+    /// Change retention windows on the host; each takes days, never or default
+    #[command(group = clap::ArgGroup::new("window").required(true).multiple(true))]
+    Set {
+        #[arg(
+            long,
+            value_name = "DAYS|never|default",
+            value_parser = retention_window,
+            group = "window",
+            help = "Delete a read thread with no open request this long after its last message (default: 14)"
+        )]
+        thread_idle: Option<String>,
+        #[arg(
+            long,
+            value_name = "DAYS|never|default",
+            value_parser = retention_window,
+            group = "window",
+            help = "Delete any thread this long after its last message (default: 30)"
+        )]
+        thread_max_age: Option<String>,
+        #[arg(
+            long,
+            value_name = "DAYS|never|default",
+            value_parser = retention_window,
+            group = "window",
+            help = "Delete a dormant agent with no remaining history this long after it was last seen (default: 90)"
+        )]
+        agent_expiry: Option<String>,
+    },
+}
+fn retention_window(s: &str) -> std::result::Result<String, String> {
+    if s == "never" || s == "default" {
+        return Ok(s.into());
+    }
+    match s.parse::<u32>() {
+        Ok(days) if (1..=36_500).contains(&days) && days.to_string() == s => Ok(s.into()),
+        _ => Err("Expected a whole number of days from 1 to 36500, never or default".into()),
+    }
 }
 /// Project subcommands.
 #[derive(Subcommand)]
@@ -1810,6 +1862,7 @@ pub async fn run(cli: Cli) -> Result<Outcome> {
                 | Commands::Ui { .. }
                 | Commands::Daemon
                 | Commands::Network { .. }
+                | Commands::Retention { .. }
         )
     );
     let selected = if uses_identity {
@@ -1922,6 +1975,8 @@ pub async fn run(cli: Cli) -> Result<Outcome> {
         Commands::Guide { topic } => integration::guide(topic.as_deref())?,
         Commands::Agents {
             project,
+            dormant,
+            all,
             after,
             limit,
         } => {
@@ -1933,6 +1988,13 @@ pub async fn run(cli: Cli) -> Result<Outcome> {
                         .transpose()?,
                     after,
                     limit,
+                    filter: if all {
+                        AgentFilter::All
+                    } else if dormant {
+                        AgentFilter::Dormant
+                    } else {
+                        AgentFilter::Current
+                    },
                 },
                 selected.map(|h| client::credential(Some(h))).transpose()?,
             )
@@ -1956,6 +2018,34 @@ pub async fn run(cli: Cli) -> Result<Outcome> {
                     limit,
                 },
                 selected.map(|h| client::credential(Some(h))).transpose()?,
+            )
+            .await?
+        }
+        Commands::Retention {
+            command: RetentionCommand::Show,
+        } => client::call(Operation::RetentionShow, None).await?,
+        Commands::Retention {
+            command:
+                RetentionCommand::Set {
+                    thread_idle,
+                    thread_max_age,
+                    agent_expiry,
+                },
+        } => {
+            if client::remote()?.is_some() {
+                return Err(Failure::new(
+                    "REMOTE_MODE",
+                    "This home is connected to a remote daemon, so its retention cannot be changed from here",
+                    "Run tala retention set on the host machine.",
+                ));
+            }
+            client::call(
+                Operation::RetentionSet {
+                    thread_idle,
+                    thread_max_age,
+                    agent_expiry,
+                },
+                None,
             )
             .await?
         }
@@ -2507,6 +2597,8 @@ pub fn render(data: &Value, attention: Option<&Value>) {
         }
     } else if let Some(projects) = data["projects"].as_array() {
         render_projects(data, projects);
+    } else if data["retention"].is_object() {
+        render_retention(data);
     } else if data["project"].is_string() && data["changed"].is_boolean() {
         let state = if data["closed"] == true {
             "closed"
@@ -2583,6 +2675,8 @@ pub fn render(data: &Value, attention: Option<&Value>) {
                     "listening"
                 } else if a["active"] == true {
                     "recently seen"
+                } else if a["dormant"] == true {
+                    "dormant"
                 } else {
                     "inactive"
                 }
@@ -2593,8 +2687,16 @@ pub fn render(data: &Value, attention: Option<&Value>) {
             }
             println!("{row}");
         }
-        if agents.is_empty() {
+        let hidden = data["hidden"]["dormant"].as_u64().unwrap_or(0);
+        if agents.is_empty() && hidden == 0 {
             println!("No registered agents. Run tala register.");
+        } else if agents.is_empty() {
+            println!("No agents match these filters.");
+        }
+        if hidden > 0 {
+            println!(
+                "{hidden} dormant agent(s) hidden. Include with: tala agents --dormant (or --all)."
+            );
         }
         if data["has_more"] == true {
             println!(
@@ -2849,6 +2951,58 @@ fn render_wait(data: &Value) {
     }
     if let Some(restart) = data["next"]["listen_again"].as_str() {
         println!("Listen again: {restart}");
+    }
+}
+fn render_retention(data: &Value) {
+    let retention = &data["retention"];
+    let window = |name: &str| {
+        let value = &retention[name];
+        let days = match value["days"].as_i64() {
+            Some(days) => format!("{days} days"),
+            None => "never".into(),
+        };
+        if value["default"] == true {
+            format!("{days} (default)")
+        } else {
+            days
+        }
+    };
+    println!("Thread idle: {}", window("thread_idle"));
+    println!("Thread maximum age: {}", window("thread_max_age"));
+    println!("Agent expiry: {}", window("agent_expiry"));
+    println!(
+        "Fixed: dormant after {} days; request results kept {} days; wait events kept {} days.",
+        retention["fixed"]["dormant_after_days"],
+        retention["fixed"]["request_results_days"],
+        retention["fixed"]["wait_events_days"]
+    );
+    let now = store::now();
+    let starts_at = retention["starts_at"].as_i64().unwrap_or(0);
+    if starts_at > now {
+        println!(
+            "Thread and agent expiry starts in {} (grace period after upgrade).",
+            human_age(starts_at - now)
+        );
+    }
+    let sweep = &retention["last_sweep"];
+    if let Some(at) = sweep["at"].as_i64() {
+        println!(
+            "Last sweep {} ago: {} thread(s), {} message(s), {} project(s), {} agent(s) deleted.",
+            human_age(now.saturating_sub(at)),
+            sweep["threads"],
+            sweep["messages"],
+            sweep["projects"],
+            sweep["agents"]
+        );
+    } else {
+        println!("No sweep has run yet.");
+    }
+    let next = &data["next_sweep"];
+    if next.is_object() {
+        println!(
+            "Next sweep will delete {} thread(s), {} message(s), {} project(s) and {} agent(s) under these settings.",
+            next["threads"], next["messages"], next["projects"], next["agents"]
+        );
     }
 }
 fn render_projects(data: &Value, projects: &[Value]) {

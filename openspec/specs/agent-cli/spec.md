@@ -16,7 +16,7 @@ Registration output and the identity guide SHALL clearly explain that the return
 - **THEN** it clearly distinguishes the private `th_` credential from public `agt_` addressing IDs
 
 ### Requirement: Complete clean command surface
-The system SHALL expose init, register, update-purpose, rename, unregister, whoami, agents, project (with list, close and reopen), send, inbox, wait, reply, accept, decline, complete, post, board, history, search, pending, resolve, handoff, guide, status, stop, ui, network (with open, extend, close, rotate-token, status, connect and disconnect), and SHALL return the attention summary when run with no subcommand. Retired session commands and aliases, including `list-projects`, `close-project`, `reopen-project`, `enable-network`, `disable-network`, `connect-remote` and `disconnect-remote`, SHALL be absent.
+The system SHALL expose init, register, update-purpose, rename, unregister, whoami, agents, project (with list, close, reopen), retention (with show and set), send, inbox, wait, reply, accept, decline, complete, post, board, history, search, pending, resolve, handoff, guide, status, stop, ui, network (with open, extend, close, rotate-token, status, connect and disconnect), and SHALL return the attention summary when run with no subcommand. Retired session commands and aliases, including `list-projects`, `close-project`, `reopen-project`, `enable-network`, `disable-network`, `connect-remote` and `disconnect-remote`, SHALL be absent.
 
 #### Scenario: Accept or decline through the CLI
 - **WHEN** the recipient runs `tala accept <id>` or `tala decline <id>`
@@ -34,6 +34,7 @@ The system SHALL expose init, register, update-purpose, rename, unregister, whoa
 - **AND** network commands appear only under `tala network`
 - **AND** help points agents to `tala guide` for the quickstart
 - **AND** project commands appear only under `tala project`
+- **AND** retention commands appear only under `tala retention`
 
 #### Scenario: Bare invocation
 - **WHEN** an agent with a selected identity runs `tala` with no subcommand
@@ -84,6 +85,27 @@ The system SHALL expose init, register, update-purpose, rename, unregister, whoa
 - **WHEN** an agent registers successfully
 - **THEN** registration output includes `data.next` with `tala guide listening`
 - **AND** human-readable registration output prints that next command without repeating the private handle
+
+#### Scenario: Agents list defaults
+- **WHEN** an agent runs `tala agents`
+- **THEN** the result omits dormant agents, includes `hidden.dormant` with their count, and in text output names the commands that include them
+
+#### Scenario: Agents list overrides
+- **WHEN** an agent runs `tala agents --dormant` or `tala agents --all`
+- **THEN** `--dormant` lists only dormant agents, `--all` lists every agent, and each agent reports its `dormant` status
+
+#### Scenario: Show retention settings
+- **WHEN** an agent runs `tala retention show` without `--agent` or `TALA_AGENT`
+- **THEN** Tala returns the effective retention windows, their sources, the expiry start time and the last sweep result
+
+#### Scenario: Change retention settings
+- **WHEN** a user runs `tala retention set --thread-idle=<days|never|default>`, `--thread-max-age=<days|never|default>` or `--agent-expiry=<days|never|default>`
+- **THEN** Tala stores the given windows, leaves the others unchanged and reports the new settings with the numbers of threads and agents the next sweep would delete
+- **AND** it requires no `--agent` or `TALA_AGENT`
+
+#### Scenario: Retention set without options
+- **WHEN** a user runs `tala retention set` with no window option
+- **THEN** Tala fails with a usage error and exit code 2
 
 ### Requirement: Purpose CLI operations and rendering
 The CLI SHALL accept optional purpose at registration and expose an identity-bound `update-purpose` command to set or clear it. `whoami` and `agents` SHALL return the same nullable purpose fields in JSON; human output SHALL safely display purpose, escape controls, and truncate at 80 Unicode scalar values.
