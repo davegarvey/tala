@@ -270,7 +270,7 @@ pub struct Store {
     db: Connection,
 }
 /// The store schema version this binary migrates to and reads.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
@@ -542,6 +542,15 @@ COMMIT;")?;
                  PRAGMA user_version=7;
                  COMMIT;"
             ))?;
+        }
+        if version < 8 {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE messages ADD COLUMN received_via TEXT;
+                 ALTER TABLE board_deliveries ADD COLUMN received_via TEXT;
+                 PRAGMA user_version=8;
+                 COMMIT;",
+            )?;
         }
         let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         if check != "ok" {
@@ -856,27 +865,50 @@ COMMIT;")?;
             Operation::Inbox {
                 peek,
                 after,
+                through,
                 limit,
                 reply_to,
                 listening,
+                wait,
             } => {
                 let id = require()?;
+                if through.is_some_and(|through| through < *after) {
+                    return Err(invalid("--through must not be below --after"));
+                }
                 tx.execute(
                     "UPDATE agents SET listening_until=? WHERE id=?",
                     params![if *listening { now() + 3 } else { 0 }, id],
                 )?;
+                // A closed window returns every delivered message in range,
+                // so an announced message stays reachable after another
+                // reader consumes it; an open read returns unread messages.
+                let selection = if through.is_some() { DELIVERED } else { UNREAD };
                 let mut page = page(
                     &tx,
-                    &format!("({UNREAD}) AND (?2 IS NULL OR messages.reply_to=?2)"),
-                    params![id, reply_to],
+                    &format!(
+                        "({selection}) AND (?2 IS NULL OR messages.reply_to=?2) AND (?3 IS NULL OR messages.id<=?3)"
+                    ),
+                    params![id, reply_to, through],
                     *after,
                     *limit,
                 )?;
+                for msg in &mut page.messages {
+                    apply_delivery_receipt(&tx, msg, id)?;
+                }
                 if !peek {
+                    let via = if reply_to.is_some() {
+                        "reply_wait"
+                    } else if *wait {
+                        "inbox_wait"
+                    } else {
+                        "inbox"
+                    };
                     for msg in &mut page.messages {
-                        acknowledge_delivery(&tx, msg.id, &msg.thread_id, id)?;
-                        msg.received_at = Some(now());
-                        msg.delivery = delivery(msg);
+                        if acknowledge_delivery(&tx, msg.id, &msg.thread_id, id, via)? {
+                            msg.received_at = Some(now());
+                            msg.received_via = Some(via.into());
+                            msg.delivery = delivery(msg);
+                        }
                     }
                 }
                 let mut data = json!(page);
@@ -1028,10 +1060,12 @@ COMMIT;")?;
                 json!({"message":message(&tx,*id)?})
             }
             Operation::MessageStatus { message: id } => {
-                let m = message(&tx, *id)?;
-                if !visible_thread(&tx, require()?, &m.thread_id)? {
+                let agent = require()?;
+                let mut m = message(&tx, *id)?;
+                if !visible_thread(&tx, agent, &m.thread_id)? {
                     return Err(thread_not_visible());
                 }
+                apply_delivery_receipt(&tx, &mut m, agent)?;
                 json!({"message":m})
             }
             Operation::Status => {
@@ -1438,6 +1472,9 @@ pub const STALE_AFTER: u64 = 24 * 60 * 60;
 /// Window within which an identical send without an explicit key is a duplicate.
 const AUTO_KEY_WINDOW: i64 = 10 * 60;
 /// Unread for agent ?1: direct messages and board replies delivered to it.
+/// Delivered to agent ?1, read or unread.
+const DELIVERED: &str =
+    "messages.recipient=?1 OR messages.id IN (SELECT message FROM board_deliveries WHERE agent=?1)";
 const UNREAD: &str = "(messages.recipient=?1 AND messages.received_at IS NULL) OR messages.id IN (SELECT message FROM board_deliveries WHERE agent=?1 AND received_at IS NULL)";
 const OPEN: &str = "messages.expects_reply=1 AND messages.answered_by IS NULL AND messages.cancelled=0 AND messages.acceptance_state!='declined' AND NOT EXISTS(SELECT 1 FROM messages superseder WHERE superseder.supersedes=messages.id)";
 /// Stale for agent ?1 with cutoff ?2: too old, or the counterpart unregistered.
@@ -1989,13 +2026,14 @@ fn row_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         accept_deadline: r.get(18)?,
         acceptance_expired_at: r.get(19)?,
         delivery_overdue_at: r.get(20)?,
+        received_via: r.get(21)?,
         delivery: String::new(),
         age_seconds: (now() - r.get::<_, i64>(12)?).max(0),
     };
     msg.delivery = delivery(&msg);
     Ok(msg)
 }
-const COLUMNS:&str="id,thread,sender,recipient,project,context,parts,kind,reply_to,supersedes,(SELECT id FROM messages successor WHERE successor.supersedes=messages.id),expects_reply,created_at,received_at,answered_by,cancelled,acceptance_state,accepted_at,accept_deadline,acceptance_expired_at,delivery_overdue_at";
+const COLUMNS:&str="id,thread,sender,recipient,project,context,parts,kind,reply_to,supersedes,(SELECT id FROM messages successor WHERE successor.supersedes=messages.id),expects_reply,created_at,received_at,answered_by,cancelled,acceptance_state,accepted_at,accept_deadline,acceptance_expired_at,delivery_overdue_at,received_via";
 fn message(tx: &Transaction<'_>, id: u64) -> Result<Message> {
     tx.query_row(
         &format!("SELECT {COLUMNS} FROM messages WHERE id=?"),
@@ -2193,12 +2231,15 @@ fn remove_thread_unread(tx: &Transaction<'_>, thread: &str, agent: &str) -> Resu
     Ok(())
 }
 
+/// Records the first receipt of a message by `agent` and how it was made.
+/// Returns whether this call made the receipt; an existing receipt is kept.
 fn acknowledge_delivery(
     tx: &Transaction<'_>,
     message_id: u64,
     thread: &str,
     agent: &str,
-) -> Result<()> {
+    via: &str,
+) -> Result<bool> {
     let direct_received = tx
         .query_row(
             "SELECT received_at FROM messages WHERE id=? AND recipient=?",
@@ -2206,34 +2247,45 @@ fn acknowledge_delivery(
             |row| row.get::<_, Option<i64>>(0),
         )
         .optional()?;
-    if matches!(direct_received, Some(None)) {
-        let changed = tx.execute(
-            "UPDATE messages SET received_at=? WHERE id=? AND recipient=? AND received_at IS NULL",
-            params![now(), message_id, agent],
-        )?;
-        if changed > 0 {
-            remove_thread_unread(tx, thread, agent)?;
-        }
+    let changed = match direct_received {
+        Some(None) => tx.execute(
+            "UPDATE messages SET received_at=?,received_via=? WHERE id=? AND recipient=? AND received_at IS NULL",
+            params![now(), via, message_id, agent],
+        )?,
+        Some(Some(_)) => 0,
+        None => tx.execute(
+            "UPDATE board_deliveries SET received_at=?,received_via=? WHERE message=? AND agent=? AND received_at IS NULL",
+            params![now(), via, message_id, agent],
+        )?,
+    };
+    if changed > 0 {
+        remove_thread_unread(tx, thread, agent)?;
+    }
+    Ok(changed > 0)
+}
+
+/// Reports `agent`'s own receipt of a board message delivered to it, which is
+/// stored per delivery rather than on the message.
+fn apply_delivery_receipt(tx: &Transaction<'_>, msg: &mut Message, agent: &str) -> Result<()> {
+    if msg.recipient.as_deref() == Some(agent) {
         return Ok(());
     }
-    if direct_received.is_some() {
-        return Ok(());
-    }
-    let board_received = tx
+    if let Some((at, via)) = tx
         .query_row(
-            "SELECT received_at FROM board_deliveries WHERE message=? AND agent=?",
-            params![message_id, agent],
-            |row| row.get::<_, Option<i64>>(0),
+            "SELECT received_at,received_via FROM board_deliveries WHERE message=? AND agent=?",
+            params![msg.id, agent],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
         )
-        .optional()?;
-    if matches!(board_received, Some(None)) {
-        let changed = tx.execute(
-            "UPDATE board_deliveries SET received_at=? WHERE message=? AND agent=? AND received_at IS NULL",
-            params![now(), message_id, agent],
-        )?;
-        if changed > 0 {
-            remove_thread_unread(tx, thread, agent)?;
-        }
+        .optional()?
+    {
+        msg.received_at = at;
+        msg.received_via = via;
+        msg.delivery = delivery(msg);
     }
     Ok(())
 }
@@ -2767,7 +2819,7 @@ fn send(tx: &Transaction<'_>, sender: &str, operation: &Operation) -> Result<Val
             tx.query_row("SELECT thread FROM messages WHERE id=?", [parent], |row| {
                 row.get(0)
             })?;
-        acknowledge_delivery(tx, *parent, &parent_thread, sender)?;
+        acknowledge_delivery(tx, *parent, &parent_thread, sender, "reply")?;
         let answered = tx.execute(
             "UPDATE messages SET answered_by=? WHERE id=? AND expects_reply=1 AND cancelled=0 AND answered_by IS NULL",
             params![id,parent],
@@ -4120,6 +4172,8 @@ mod tests {
         assert!(attention.to_string().find("hello").is_none());
         let consume = Operation::Inbox {
             peek: false,
+            through: None,
+            wait: false,
             after: 0,
             limit: 50,
             reply_to: None,
@@ -4274,6 +4328,8 @@ mod tests {
     fn inbox(peek: bool) -> Operation {
         Operation::Inbox {
             peek,
+            through: None,
+            wait: false,
             after: 0,
             limit: 50,
             reply_to: None,
@@ -4379,6 +4435,211 @@ mod tests {
             .unwrap();
         assert!(attention.is_none());
     }
+    fn window(peek: bool, after: u64, through: u64, limit: usize) -> Operation {
+        Operation::Inbox {
+            peek,
+            after,
+            through: Some(through),
+            limit,
+            reply_to: None,
+            listening: false,
+            wait: false,
+        }
+    }
+    fn ids(v: &Value) -> Vec<u64> {
+        v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_u64().unwrap())
+            .collect()
+    }
+    #[test]
+    fn closed_window_returns_received_and_acknowledges_only_unread() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let c = register(&mut store, "c");
+        let first = id_of(
+            &store
+                .execute(&rpc(send(&b.agent, "1"), Some(a.clone())))
+                .unwrap(),
+        );
+        let consumed = store.execute(&rpc(inbox(false), Some(b.clone()))).unwrap();
+        assert_eq!(consumed["messages"][0]["received_via"], "inbox");
+        let first_at = consumed["messages"][0]["received_at"].clone();
+        // Addressed to another agent inside the range: never in b's window.
+        store
+            .execute(&rpc(send(&c.agent, "other"), Some(a.clone())))
+            .unwrap();
+        let second = id_of(
+            &store
+                .execute(&rpc(send(&b.agent, "2"), Some(a.clone())))
+                .unwrap(),
+        );
+
+        let peeked = store
+            .execute(&rpc(window(true, 0, second, 50), Some(b.clone())))
+            .unwrap();
+        assert_eq!(ids(&peeked), [first, second]);
+        assert_eq!(peeked["messages"][0]["delivery"], "received");
+        assert!(peeked["messages"][1]["received_at"].is_null());
+
+        let read = store
+            .execute(&rpc(window(false, 0, second, 50), Some(b.clone())))
+            .unwrap();
+        assert_eq!(ids(&read), [first, second]);
+        assert_eq!(read["messages"][0]["received_at"], first_at);
+        assert_eq!(read["messages"][0]["received_via"], "inbox");
+        assert_eq!(read["messages"][1]["received_via"], "inbox");
+        assert_eq!(read["next_after"], second);
+        assert!(texts(&store.execute(&rpc(inbox(true), Some(b))).unwrap()).is_empty());
+    }
+    #[test]
+    fn closed_window_paginates_and_rejects_inverted_bounds() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let sent: Vec<u64> = (0..3)
+            .map(|n| {
+                id_of(
+                    &store
+                        .execute(&rpc(send(&b.agent, &n.to_string()), Some(a.clone())))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        store.execute(&rpc(inbox(false), Some(b.clone()))).unwrap();
+        let page = store
+            .execute(&rpc(window(true, 0, sent[2], 2), Some(b.clone())))
+            .unwrap();
+        assert_eq!(ids(&page), &sent[..2]);
+        assert_eq!(page["has_more"], true);
+        let rest = store
+            .execute(&rpc(
+                window(true, page["next_after"].as_u64().unwrap(), sent[2], 2),
+                Some(b.clone()),
+            ))
+            .unwrap();
+        assert_eq!(ids(&rest), &sent[2..]);
+        assert_eq!(rest["has_more"], false);
+        let error = store
+            .execute(&rpc(window(false, sent[2], sent[1], 50), Some(b)))
+            .unwrap_err();
+        assert_eq!(error.code, "INVALID_OPERATION");
+    }
+    #[test]
+    fn closed_window_includes_board_deliveries_with_their_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let plan = id_of(&store.execute(&rpc(post("plan"), Some(a.clone()))).unwrap());
+        let noted = id_of(
+            &store
+                .execute(&rpc(reply(plan, "noted"), Some(b.clone())))
+                .unwrap(),
+        );
+        let unread = store
+            .execute(&rpc(window(true, plan, noted, 50), Some(a.clone())))
+            .unwrap();
+        assert_eq!(ids(&unread), [noted]);
+        assert!(unread["messages"][0]["received_at"].is_null());
+        store.execute(&rpc(inbox(false), Some(a.clone()))).unwrap();
+        let received = store
+            .execute(&rpc(window(true, plan, noted, 50), Some(a.clone())))
+            .unwrap();
+        assert_eq!(ids(&received), [noted]);
+        assert_eq!(received["messages"][0]["delivery"], "received");
+        assert_eq!(received["messages"][0]["received_via"], "inbox");
+        let status = store
+            .execute(&rpc(Operation::MessageStatus { message: noted }, Some(a)))
+            .unwrap();
+        assert_eq!(status["message"]["received_via"], "inbox");
+    }
+    #[test]
+    fn receipts_record_reply_wait_inbox_wait_and_reply() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let request = id_of(
+            &store
+                .execute(&rpc(send(&b.agent, "q"), Some(a.clone())))
+                .unwrap(),
+        );
+        // Replying acknowledges the unread parent.
+        let answer = id_of(
+            &store
+                .execute(&rpc(reply(request, "answer"), Some(b.clone())))
+                .unwrap(),
+        );
+        let status = |store: &mut Store, id: u64, who: &Credential| {
+            store
+                .execute(&rpc(
+                    Operation::MessageStatus { message: id },
+                    Some(who.clone()),
+                ))
+                .unwrap()["message"]["received_via"]
+                .clone()
+        };
+        assert_eq!(status(&mut store, request, &b), "reply");
+        // A correlated reply consumed by a blocking send or reply wait.
+        store
+            .execute(&rpc(
+                Operation::Inbox {
+                    peek: false,
+                    after: 0,
+                    through: None,
+                    limit: 50,
+                    reply_to: Some(request),
+                    listening: false,
+                    wait: true,
+                },
+                Some(a.clone()),
+            ))
+            .unwrap();
+        assert_eq!(status(&mut store, answer, &a), "reply_wait");
+        let note = id_of(
+            &store
+                .execute(&rpc(send(&b.agent, "n"), Some(a.clone())))
+                .unwrap(),
+        );
+        store
+            .execute(&rpc(
+                Operation::Inbox {
+                    peek: false,
+                    after: 0,
+                    through: None,
+                    limit: 50,
+                    reply_to: None,
+                    listening: false,
+                    wait: true,
+                },
+                Some(b.clone()),
+            ))
+            .unwrap();
+        assert_eq!(status(&mut store, note, &b), "inbox_wait");
+        // A later reply keeps the first receipt.
+        store
+            .execute(&rpc(reply(note, "thanks"), Some(b.clone())))
+            .unwrap();
+        assert_eq!(status(&mut store, note, &b), "inbox_wait");
+    }
+    #[test]
+    fn consuming_window_replay_returns_original_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        let sent = id_of(&store.execute(&rpc(send(&b.agent, "k"), Some(a))).unwrap());
+        let request = rpc(window(false, 0, sent, 50), Some(b.clone()));
+        let first = store.execute(&request).unwrap();
+        assert_eq!(first["messages"][0]["received_via"], "inbox");
+        assert_eq!(store.execute(&request).unwrap(), first);
+    }
     #[test]
     fn lost_inbox_response_replays_same_batch_after_restart() {
         let temp = tempfile::tempdir().unwrap();
@@ -4390,6 +4651,8 @@ mod tests {
         let request = rpc(
             Operation::Inbox {
                 peek: false,
+                through: None,
+                wait: false,
                 after: 0,
                 limit: 50,
                 reply_to: None,
@@ -5187,6 +5450,57 @@ mod tests {
         assert_eq!(violations, 0);
     }
     #[test]
+    fn receipt_provenance_migration_keeps_receipts_without_guessing_how() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        let mut store = Store::open(&path).unwrap();
+        let a = register(&mut store, "a");
+        let b = register(&mut store, "b");
+        store
+            .execute(&rpc(send(&b.agent, "read"), Some(a.clone())))
+            .unwrap();
+        store.execute(&rpc(inbox(false), Some(b.clone()))).unwrap();
+        store
+            .execute(&rpc(send(&b.agent, "unread"), Some(a.clone())))
+            .unwrap();
+        store
+            .db
+            .execute_batch(
+                "ALTER TABLE messages DROP COLUMN received_via;
+                 ALTER TABLE board_deliveries DROP COLUMN received_via;
+                 PRAGMA user_version=7;",
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let window = store
+            .execute(&rpc(
+                Operation::Inbox {
+                    peek: true,
+                    after: 0,
+                    through: Some(2),
+                    limit: 50,
+                    reply_to: None,
+                    listening: false,
+                    wait: false,
+                },
+                Some(b.clone()),
+            ))
+            .unwrap();
+        let messages = window["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0]["received_at"].is_i64());
+        assert!(messages[0]["received_via"].is_null());
+        assert!(messages[1]["received_at"].is_null());
+        assert!(messages[1]["received_via"].is_null());
+        assert_foreign_keys(&store);
+    }
+    #[test]
     fn retention_migration_keeps_history_and_starts_after_grace() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("db");
@@ -5217,7 +5531,10 @@ mod tests {
                 "DROP INDEX rpc_results_created; DROP INDEX agent_events_created;
                  DROP INDEX thread_summaries_latest; DROP INDEX participants_agent;
                  ALTER TABLE rpc_results DROP COLUMN created_at;
-                 DROP TABLE settings; PRAGMA user_version=6;",
+                 DROP TABLE settings;
+                 ALTER TABLE messages DROP COLUMN received_via;
+                 ALTER TABLE board_deliveries DROP COLUMN received_via;
+                 PRAGMA user_version=6;",
             )
             .unwrap();
         drop(store);
