@@ -161,14 +161,18 @@ Thread-list cursors SHALL be bound to the authenticated identity. Snapshots SHAL
 - **THEN** Tala evicts that agent's oldest snapshot and its cursors
 
 ### Requirement: Thread-list protocol and storage versions match
-The CLI and daemon SHALL use protocol version 13 for lifecycle coordination, thread listing, request decisions, durable wait events, network-window operations, dormant-agent listing and retention settings. The daemon SHALL migrate SQLite schema version 6 to version 7 transactionally while preserving existing identities, messages, and receipts, and SHALL reject incompatible protocol versions before mutation.
+The CLI and daemon SHALL use protocol version 14 for lifecycle coordination, thread listing, request decisions, durable wait events, network-window operations, dormant-agent listing, retention settings, closed inbox windows and receipt provenance. The daemon SHALL migrate SQLite schema version 7 to version 8 transactionally while preserving existing identities, messages, and receipts, and SHALL reject incompatible protocol versions before mutation.
 
 #### Scenario: Existing database upgrades in place
-- **WHEN** protocol 13 opens a schema version 6 database
+- **WHEN** protocol 14 opens a schema version 7 database
+- **THEN** it adds receipt provenance columns transactionally, keeps every existing `received_at`, and reports `received_via` as null for receipts made before the upgrade
+
+#### Scenario: Retention schema upgrade
+- **WHEN** Tala opens a schema version 6 database
 - **THEN** it adds request-result timestamps, retention settings and the retention start time transactionally without replacing identity, message or receipt rows
 
 #### Scenario: Incompatible pre-list daemon
-- **WHEN** a protocol 12 CLI contacts a protocol 13 daemon or vice versa
+- **WHEN** a protocol 13 CLI contacts a protocol 14 daemon or vice versa
 - **THEN** Tala reports protocol incompatibility before applying any operation
 - **AND** the user is directed to stop an old daemon using its matching binary before upgrading
 
@@ -176,6 +180,6 @@ The CLI and daemon SHALL use protocol version 13 for lifecycle coordination, thr
 - **WHEN** Tala opens a schema version 4 database
 - **THEN** it creates and backfills thread-list summaries and access state in a transaction, preserves existing messages and receipts, and records schema version 5
 
-#### Scenario: Release 1.13 daemon
-- **WHEN** a protocol 13 CLI finds a running protocol 12 daemon from v3.1.0
+#### Scenario: Release 4.0 daemon
+- **WHEN** a protocol 14 CLI finds a running protocol 13 daemon from v4.0.0
 - **THEN** it reports `PROTOCOL_MISMATCH` before any operation and directs the user to stop that daemon with its matching binary

@@ -68,14 +68,17 @@ Messages and requests in JSON output SHALL include `age_seconds` computed by the
 - **THEN** events may repeat but none are lost or acknowledged by replay
 
 #### Scenario: Wait notification preserves unread receipt
-- **WHEN** `tala wait` returns an unread message notification
+- **WHEN** `tala wait` returns an unread message notification and no other read consumes it
 - **THEN** `tala inbox --peek` still returns that message as unread
+
+#### Scenario: Announced message consumed by another reader
+- **WHEN** `tala wait` returns a notification and another consuming read under the same identity then acknowledges that message
+- **THEN** the wait's suggested inbox fetch still returns the message, reporting that it was received and how
 
 #### Scenario: Lost wait output can safely replay
 - **WHEN** an agent resumes with an earlier inbox cursor after losing a wait result
 - **THEN** the notification may repeat
 - **AND** the message remains available until explicitly consumed or its thread expires
-
 
 ### Requirement: Overdue delivery alerts reflect recipient state
 The system SHALL emit at most one delivery-overdue event per unread message, and SHALL not emit the event when its recipient is inactive when the overdue threshold is processed. Send output SHALL distinguish the persisted send-time listening observation from the recipient's current active/listening state.

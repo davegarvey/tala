@@ -43,7 +43,7 @@ Alternatives considered:
 
 A window read selects direct messages with `recipient=?agent` and board deliveries for `?agent`, with IDs in the range, read or unread, ordered by ID and limited by `--limit`. The existing `UNREAD` predicate is used only when `--through` is absent. A consuming window read calls `acknowledge_delivery` for every returned message. That call already does nothing for received messages, so the first receipt is kept and only unread messages are acknowledged. `next_after` and `has_more` keep their meaning within the window.
 
-`--through` works with `--wait`. A consuming `inbox --wait --through` returns as soon as the window holds an unread message. `--reply-to` combines with a window as a further filter.
+`--through` is rejected with `--wait` as a usage error: a window includes received messages, so a waiting window would return at once, and waiting is `tala wait`'s job. `--reply-to` combines with a window as a further filter.
 
 ### D3. Receipt provenance
 
@@ -58,7 +58,7 @@ Add a nullable `received_via TEXT` column to `messages` and to `board_deliveries
 
 `Operation::Inbox` gains `wait: bool`, because the daemon cannot otherwise distinguish a consuming wait's final read from a plain `inbox`. The existing `listening` field is set only for peeking waits, so it cannot be reused for this.
 
-Message JSON adds `received_via` next to `received_at`. For board messages, both report the selected agent's delivery row, as `received_at` already does.
+Message JSON adds `received_via` next to `received_at`. For board messages delivered to the reader, inbox reads and `tala status --message` report the reader's own delivery row for both fields.
 
 ### D4. Wait's fetch command
 
@@ -66,7 +66,7 @@ Message JSON adds `received_via` next to `received_at`. For board messages, both
 
 ### D5. Text rendering
 
-In text format, a window message that was already received is labelled, for example `[2] direct_request from codex — already received 40s ago via inbox_wait`. The agent then knows another process of its own may have acted on it. JSON carries the same facts in `received_at` and `received_via`.
+In text format, a message with a recorded receipt gets a line such as `Received 40s ago via inbox_wait.` In a window read this tells the agent that another process of its own may have acted on it. JSON carries the same facts in `received_at` and `received_via`.
 
 ### D6. Versions
 
