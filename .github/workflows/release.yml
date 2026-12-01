@@ -113,9 +113,19 @@ jobs:
         with:
           platforms: arm64
 
+      # cross has no release since v0.2.5 (2023), so it is installed from git
+      # at a pinned revision. setup-rust-toolchain exports RUSTFLAGS=-D warnings,
+      # which would turn cross's own warnings into errors; since Rust 1.100 its
+      # eyre::bail! calls warn (cross-rs/cross#1789). Clear RUSTFLAGS here only:
+      # Tala's own build keeps -D warnings.
       - name: Install cross
         if: matrix.cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
+        env:
+          CROSS_REV: a9301e91f72bba3850460512685f6b16062015ff
+          RUSTFLAGS: ""
+        run: |
+          cargo install cross --locked \
+            --git https://github.com/cross-rs/cross --rev "$CROSS_REV"
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
