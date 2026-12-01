@@ -2435,7 +2435,7 @@ fn inactive_recipient_does_not_generate_overdue_event() {
             "send",
             "--to",
             &recipient.id,
-            "--delivery-overdue-after=1",
+            "--delivery-overdue-after=4",
             "queued",
         ],
     );
@@ -2450,11 +2450,14 @@ fn inactive_recipient_does_not_generate_overdue_event() {
         sent_while_inactive["recipient_presence"]["current_state"],
         "inactive"
     );
+    // created_at has whole-second resolution, so the deadline leaves room
+    // for unregister to finish before it passes; it then passes during the
+    // wait, while the recipient is inactive.
     let output = h
         .command(
             &h.a,
             Some(&sender),
-            &["wait", "--event-after=0", "--timeout=2"],
+            &["wait", "--event-after=0", "--timeout=7"],
         )
         .output()
         .unwrap();
