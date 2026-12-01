@@ -168,10 +168,10 @@ fn guide_is_available_without_identity_or_daemon_in_json_and_human_modes() {
     assert!(!listening.contains("### Reference loop for a harness"));
     let topic = h.ok(&h.a, None, &["guide", "harness", "--format=json"]);
     let harness = topic["content"].as_str().unwrap();
-    assert!(harness.contains("--limit=\"$N\""));
+    assert!(harness.contains("--through=\"$THROUGH\""));
     assert!(harness.contains("requires Bash and Python 3"));
     assert!(harness.contains("mv \"$tmp\" \"$path\""));
-    assert!(harness.contains("Keep one inbox reader per identity"));
+    assert!(harness.contains("Do not run a consuming `tala inbox --wait`"));
     assert!(harness.contains("does not run commands from `next.*`"));
     assert!(harness.contains("exit **3** means timeout"));
     assert!(harness.contains("exit **5** means the daemon was intentionally stopped"));
@@ -957,6 +957,124 @@ fn bounded_ack_leaves_messages_arriving_after_peek_unread() {
     assert_eq!(remaining["messages"].as_array().unwrap().len(), 1);
     assert_eq!(remaining["messages"][0]["id"], third["message"]["id"]);
     assert_eq!(remaining["messages"][0]["delivery"], "stored");
+}
+/// Issue #166: wait announces a message, another consuming read under the
+/// same identity acknowledges it, and the fetch command wait suggested must
+/// still return it, reporting how it was received.
+#[test]
+fn wait_suggested_fetch_returns_message_consumed_by_another_reader() {
+    let h = Harness::new();
+    let sender = h.register(&h.a, "sender");
+    let recipient = h.register(&h.a, "recipient");
+    let first = h.send(&sender, &recipient, "already handled");
+    let first_id = first["message"]["id"].as_u64().unwrap();
+    h.ok(&h.a, Some(&recipient), &["inbox"]);
+    let sent = h.send(&sender, &recipient, "please review");
+    let sent_id = sent["message"]["id"].as_u64().unwrap();
+
+    let wait = h.ok(
+        &h.a,
+        Some(&recipient),
+        &[
+            "wait",
+            "--only=inbox",
+            &format!("--inbox-after={first_id}"),
+            "--timeout=5",
+        ],
+    );
+    let fetch = wait["next"]["inbox"].as_str().unwrap().to_string();
+    assert_eq!(
+        fetch,
+        format!("tala inbox --peek --after={first_id} --through={sent_id}")
+    );
+
+    // A forgotten background `tala inbox --wait` consumes the message first.
+    let consumed = h.ok(&h.a, Some(&recipient), &["inbox", "--wait", "--timeout=5"]);
+    assert_eq!(consumed["messages"][0]["id"], sent_id);
+    assert_eq!(consumed["messages"][0]["received_via"], "inbox_wait");
+
+    let args: Vec<&str> = fetch.split_whitespace().skip(1).collect();
+    let fetched = h.ok(&h.a, Some(&recipient), &args);
+    let messages = fetched["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], sent_id);
+    assert_eq!(messages[0]["delivery"], "received");
+    assert_eq!(messages[0]["received_via"], "inbox_wait");
+    assert_eq!(fetched["next_after"], sent_id);
+
+    let status = h.ok(
+        &h.a,
+        Some(&recipient),
+        &["status", &format!("--message={sent_id}")],
+    );
+    assert_eq!(status["message"]["received_via"], "inbox_wait");
+    // Unread-only reads are unchanged.
+    let unread = h.ok(&h.a, Some(&recipient), &["inbox", "--peek"]);
+    assert!(unread["messages"].as_array().unwrap().is_empty());
+
+    // Text output says the message was already received and how.
+    let text = h.raw(
+        &h.a,
+        Some(&recipient),
+        &["--format=text"]
+            .iter()
+            .copied()
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>(),
+    );
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("Received "), "{text}");
+    assert!(text.contains(" via inbox_wait."), "{text}");
+
+    // An inverted window and a waiting window are usage errors.
+    let o = h.raw(
+        &h.a,
+        Some(&recipient),
+        &["inbox", "--peek", "--after=5", "--through=4"],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    let o = h.raw(&h.a, Some(&recipient), &["inbox", "--wait", "--through=4"]);
+    assert_eq!(o.status.code(), Some(2));
+}
+/// A truncated wait page still suggests a window ending at the last
+/// announced message; the next wait announces the rest.
+#[test]
+fn wait_window_ends_at_last_announced_message_when_truncated() {
+    let h = Harness::new();
+    let sender = h.register(&h.a, "sender");
+    let recipient = h.register(&h.a, "recipient");
+    let ids: Vec<u64> = (0..51)
+        .map(|n| {
+            h.ok(
+                &h.a,
+                Some(&sender),
+                &["send", "--to", &recipient, &format!("m{n}")],
+            )["message"]["id"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    let wait = h.ok(
+        &h.a,
+        Some(&recipient),
+        &["wait", "--only=inbox", "--timeout=5"],
+    );
+    assert_eq!(wait["inbox_has_more"], true);
+    assert_eq!(
+        wait["next"]["inbox"],
+        format!("tala inbox --peek --after=0 --through={}", ids[49])
+    );
+    let again = wait["next"]["listen_again"].as_str().unwrap().to_string();
+    let args: Vec<&str> = again.split_whitespace().skip(1).collect();
+    let rest = h.ok(&h.a, Some(&recipient), &args);
+    assert_eq!(
+        rest["next"]["inbox"],
+        format!(
+            "tala inbox --peek --after={} --through={}",
+            ids[49], ids[50]
+        )
+    );
 }
 #[test]
 fn concurrent_inbox_consumers_receive_disjoint_batches() {
@@ -4582,7 +4700,7 @@ fn network(h: &Harness, args: &[&str]) -> Value {
 
 fn rpc_over_network(address: &str, token: &str, op: &str) -> String {
     let body = format!(
-        r#"{{"protocol_version":13,"request_id":"net-{op}","credential":null,"operation":{{"op":"{op}","bind":"127.0.0.1:0","seconds":60}}}}"#
+        r#"{{"protocol_version":14,"request_id":"net-{op}","credential":null,"operation":{{"op":"{op}","bind":"127.0.0.1:0","seconds":60}}}}"#
     );
     tls_request(
         address,

@@ -133,7 +133,7 @@ Sends without `--key` derive their idempotency key from sender, target and conte
 
 When daemon metadata points at a port that refuses connections, the client starts a new daemon. When the daemon cannot be reached for any other reason, such as a sandbox blocking loopback or a paused process, it reports `DAEMON_UNREACHABLE` and never starts a second daemon; `tala status` then reports `reachable:false`.
 
-Lists default to 50 items (maximum 500). Repeat with `--after=<next_after>` while `has_more` is true. Inbox acknowledges only returned messages atomically; `--peek` does not acknowledge. Delivery states are `stored`, `received`, `answered`, and `cancelled`. Receipt means fetched through inbox or explicitly replied to, not proof of comprehension.
+Lists default to 50 items (maximum 500). Repeat with `--after=<next_after>` while `has_more` is true. Inbox acknowledges only returned messages atomically; `--peek` does not acknowledge. Without `--through`, inbox returns unread messages only. `--after=N --through=M` reads every message delivered to you with an ID in (N, M], including ones already received; `tala wait` suggests this window for the messages it announced, so the fetch still returns a message another reader of yours consumed first. Delivery states are `stored`, `received`, `answered`, and `cancelled`. Receipt means fetched through inbox or explicitly replied to, not proof of comprehension. `received_via` records how the first receipt was made: `inbox`, `inbox_wait`, `reply_wait` (a consumed correlated reply) or `reply`; it is `null` for unread messages and for receipts made before Tala recorded it.
 
 ## Project lifecycle
 
@@ -249,6 +249,13 @@ Upgrade from protocol 3:
 1. Stop the protocol 3 daemon with its matching binary (`tala stop`).
 2. Install the new binary and verify its version.
 3. Start Tala with the new binary; the database migrates transactionally, preserves existing agents/messages, and assigns each existing project to its earliest registered agent.
+
+Upgrade from protocol 13:
+
+1. Stop the protocol 13 daemon with its matching binary (`tala stop`); active waiters exit with the stopped code.
+2. Install the new binary and verify `tala --version`.
+3. Start Tala. SQLite migrates from schema 7 to schema 8, adding `received_via` to receipts. Receipts made before the upgrade keep their `received_at` and report `received_via: null`.
+4. Harness loops that acknowledge with `tala inbox --after=<cursor> --limit=<n>` should switch to the window that `tala wait` suggests, `--after=<cursor> --through=<last announced ID>`, which stays correct when another reader consumes a message first.
 
 Upgrade from protocol 12:
 

@@ -222,6 +222,13 @@ pub enum Commands {
         reply_to: Option<u64>,
         #[arg(
             long,
+            value_name = "MESSAGE_ID",
+            conflicts_with = "wait",
+            help = "Read every message delivered to you up to this ID, including received ones"
+        )]
+        through: Option<u64>,
+        #[arg(
+            long,
             default_value_t = 60,
             help = "Overall wait deadline in seconds; 0 waits indefinitely"
         )]
@@ -898,9 +905,11 @@ async fn wait_inbox(
         let operation = |peek: bool| Operation::Inbox {
             peek,
             after,
+            through: None,
             limit,
             reply_to,
             listening: peek,
+            wait: true,
         };
         let (request_id, op) = match &consume_id {
             Some(id) => (id.clone(), operation(false)),
@@ -1051,8 +1060,14 @@ fn wait_result(
     let board_present = events
         .values()
         .any(|(_, sources)| sources.iter().any(|s| s == "board"));
-    let inbox_next =
-        inbox_present.then(|| format!("tala inbox --peek --after={}", meta.inbox_before));
+    let inbox_next = inbox_present.then(|| {
+        // A closed window returns every announced message even if another
+        // reader acknowledges it before this fetch runs.
+        format!(
+            "tala inbox --peek --after={} --through={}",
+            meta.inbox_before, meta.inbox_after
+        )
+    });
     let mut board_next = board_present.then(|| format!("tala board --after={}", meta.board_before));
     if let Some(command) = &mut board_next {
         if !meta.project.is_empty() {
@@ -2203,9 +2218,13 @@ pub async fn run(cli: Cli) -> Result<Outcome> {
             peek,
             wait,
             reply_to,
+            through,
             timeout,
             page,
         } => {
+            if through.is_some_and(|through| through < page.after) {
+                return Err(usage("--through must not be below --after"));
+            }
             let c = client::credential(selected)?;
             if wait {
                 if human {
@@ -2220,9 +2239,11 @@ pub async fn run(cli: Cli) -> Result<Outcome> {
                 Operation::Inbox {
                     peek,
                     after: page.after,
+                    through,
                     limit: page.limit,
                     reply_to,
                     listening: false,
+                    wait: false,
                 },
                 Some(c),
             )
@@ -3120,6 +3141,15 @@ fn render_message(v: &Value) {
                 _ => {}
             }
         }
+    }
+    if let (Some(via), Some(at), Some(created)) = (
+        v["received_via"].as_str(),
+        v["received_at"].as_i64(),
+        v["created_at"].as_i64(),
+    ) {
+        // Shows when another reader under this identity already consumed it.
+        let age = v["age_seconds"].as_i64().unwrap_or(0) - (at - created).max(0);
+        println!("  Received {} ago via {via}.", human_age(age.max(0)));
     }
     if let Some(id) = v["supersedes"].as_u64() {
         println!("  Supersedes message {id}.");

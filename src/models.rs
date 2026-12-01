@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Every error code with its retry class, meaning and default next command.
 /// Retry classes: `safe` (repeat as is), `same_key` (repeat with the same
@@ -415,6 +415,9 @@ pub struct Message {
     pub expects_reply: bool,
     pub created_at: i64,
     pub received_at: Option<i64>,
+    /// How the first receipt was made: inbox, inbox_wait, reply_wait or reply.
+    #[serde(default)]
+    pub received_via: Option<String>,
     pub answered_by: Option<u64>,
     pub cancelled: bool,
     #[serde(default)]
@@ -498,9 +501,16 @@ pub enum Operation {
     Inbox {
         peek: bool,
         after: u64,
+        /// Closed upper bound: read every delivered message in (after, through],
+        /// including messages already received.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        through: Option<u64>,
         limit: usize,
         reply_to: Option<u64>,
         listening: bool,
+        /// A consuming `inbox --wait`, recorded as the receipt's provenance.
+        #[serde(default)]
+        wait: bool,
     },
     Board {
         project: String,
