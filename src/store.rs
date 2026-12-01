@@ -1069,14 +1069,27 @@ COMMIT;")?;
                 if msg.answered_by.is_some() {
                     return Err(invalid("Request is already answered"));
                 }
-                tx.execute("UPDATE messages SET cancelled=1 WHERE id=?", [id])?;
-                if msg.accepted_at.is_some() {
-                    if let Some(recipient) = msg.recipient.as_deref() {
-                        record_event(&tx, recipient, "request_cancelled", *id, None)?;
+                if msg.cancelled {
+                    // Repeating a cancellation changes nothing and records no event.
+                    json!({"message":msg,"changed":false})
+                } else {
+                    if msg.acceptance_state == "declined" {
+                        return Err(invalid("Request was declined"));
                     }
+                    if let Some(successor) = msg.superseded_by {
+                        return Err(invalid(format!(
+                            "Request {id} was superseded by message {successor}; cancel the latest message in the chain"
+                        )));
+                    }
+                    tx.execute("UPDATE messages SET cancelled=1 WHERE id=?", [id])?;
+                    if msg.accepted_at.is_some() {
+                        if let Some(recipient) = msg.recipient.as_deref() {
+                            record_event(&tx, recipient, "request_cancelled", *id, None)?;
+                        }
+                    }
+                    tx.execute("DELETE FROM thread_open_requests WHERE message=?", [id])?;
+                    json!({"message":message(&tx,*id)?,"changed":true})
                 }
-                tx.execute("DELETE FROM thread_open_requests WHERE message=?", [id])?;
-                json!({"message":message(&tx,*id)?})
             }
             Operation::MessageStatus { message: id } => {
                 let agent = require()?;
@@ -3469,6 +3482,90 @@ mod tests {
             *parts = vec![Part::Text { text: text.into() }];
         }
         op
+    }
+    #[test]
+    fn senders_cancel_only_active_requests_and_repeat_cancellation_is_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("db")).unwrap();
+        let sender = register(&mut store, "sender");
+        let recipient = register(&mut store, "recipient");
+        let request = |store: &mut Store, key: &str| {
+            store
+                .execute(&rpc(send(&recipient.agent, key), Some(sender.clone())))
+                .unwrap()["message"]["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let cancel = |store: &mut Store, id: u64| {
+            store.execute(&rpc(
+                Operation::Resolve { message: id },
+                Some(sender.clone()),
+            ))
+        };
+        let events = |store: &mut Store| -> i64 {
+            store
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_events WHERE type='request_cancelled'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // An accepted request cancels once; repeating it changes nothing.
+        let accepted = request(&mut store, "accepted");
+        store
+            .execute(&rpc(
+                Operation::Accept {
+                    message: accepted,
+                    note: None,
+                },
+                Some(recipient.clone()),
+            ))
+            .unwrap();
+        let first = cancel(&mut store, accepted).unwrap();
+        assert_eq!(first["changed"], true);
+        assert_eq!(first["message"]["delivery"], "cancelled");
+        assert_eq!(events(&mut store), 1);
+        let again = cancel(&mut store, accepted).unwrap();
+        assert_eq!(again["changed"], false);
+        assert_eq!(again["message"]["delivery"], "cancelled");
+        assert_eq!(events(&mut store), 1);
+
+        // A declined request stays declined, not cancelled.
+        let declined = request(&mut store, "declined");
+        store
+            .execute(&rpc(
+                Operation::Decline {
+                    message: declined,
+                    reason: None,
+                },
+                Some(recipient.clone()),
+            ))
+            .unwrap();
+        let error = cancel(&mut store, declined).unwrap_err();
+        assert_eq!(error.code, "INVALID_OPERATION");
+        assert!(
+            !message(&store.db.transaction().unwrap(), declined)
+                .unwrap()
+                .cancelled
+        );
+
+        // A superseded request is settled by its successor.
+        let superseded = request(&mut store, "superseded");
+        let successor = store
+            .execute(&rpc(
+                amendment(&recipient.agent, "successor", superseded, true),
+                Some(sender.clone()),
+            ))
+            .unwrap()["message"]["id"]
+            .as_u64()
+            .unwrap();
+        let error = cancel(&mut store, superseded).unwrap_err();
+        assert_eq!(error.code, "INVALID_OPERATION");
+        assert!(error.message.contains(&successor.to_string()));
+        assert_eq!(cancel(&mut store, successor).unwrap()["changed"], true);
     }
     fn amendment(to: &str, key: &str, target: u64, request: bool) -> Operation {
         let mut op = send(to, key);
