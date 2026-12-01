@@ -5534,3 +5534,22 @@ fn failed_retention_sweep_is_logged_and_clients_continue() {
     h.ok(&h.a, Some(&a), &["whoami"]);
     assert!(h.ok(&h.a, None, &["retention", "show"])["retention"]["last_sweep"].is_null());
 }
+
+#[test]
+fn unregistered_agent_stays_inactive_after_further_commands() {
+    let h = Harness::new();
+    let sender = h.register(&h.a, "sender");
+    let gone = h.register(&h.a, "gone");
+    h.ok(&h.a, Some(&gone), &["unregister"]);
+    // The handle still reads its own history, but that does not reactivate it.
+    h.ok(&h.a, Some(&gone), &["inbox"]);
+    h.ok(&h.a, Some(&gone), &["whoami"]);
+    let dormant = h.ok(&h.a, None, &["agents", "--dormant"]);
+    assert_eq!(dormant["agents"][0]["id"], gone.id);
+    let sent = h.ok(
+        &h.a,
+        Some(&sender),
+        &["send", "--to", &gone.id, "still offline"],
+    );
+    assert_eq!(sent["recipient_presence"]["current_state"], "inactive");
+}
