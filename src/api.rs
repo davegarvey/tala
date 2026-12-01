@@ -139,7 +139,7 @@ async fn execute(s: AppState, payload: Payload) -> Reply {
             Err(Failure::new(
                 "PROTOCOL_MISMATCH",
                 "CLI and daemon protocol versions differ",
-                "Stop the old daemon using its matching binary, then retry.",
+                crate::models::PROTOCOL_MISMATCH_HINT,
             ))
         } else {
             s.network.execute(&s, &request.operation).await

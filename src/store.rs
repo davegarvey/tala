@@ -51,11 +51,30 @@ const THREAD_LIST_SUMMARY_QUERY: &str =
      WHERE v.agent=?1
      ORDER BY v.latest_message_id DESC,v.thread ASC";
 
+/// Current Unix time in seconds. Every timestamp and deadline Tala stores
+/// comes from here, so debug builds can shift it for tests: see
+/// [`test_clock_offset`].
 pub fn now() -> i64 {
-    SystemTime::now()
+    let real = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64
+        .as_secs() as i64;
+    #[cfg(debug_assertions)]
+    let real = real + test_clock_offset();
+    real
+}
+
+/// Seconds that debug builds add to [`now`]. When `TALA_TEST_CLOCK` names a
+/// file, its contents are the offset, read on every call so that a test can
+/// move time forward while the daemon runs instead of sleeping past a
+/// deadline. A missing or unreadable file means no offset. Wait timeouts use
+/// the monotonic clock and are unaffected.
+#[cfg(debug_assertions)]
+fn test_clock_offset() -> i64 {
+    std::env::var_os("TALA_TEST_CLOCK")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|offset| offset.trim().parse().ok())
+        .unwrap_or(0)
 }
 pub fn home() -> PathBuf {
     std::env::var_os("TALA_HOME")
@@ -574,7 +593,7 @@ COMMIT;")?;
             return Err(Failure::new(
                 "PROTOCOL_MISMATCH",
                 "CLI and daemon protocol versions differ",
-                "Stop the old daemon using its matching binary, then retry.",
+                crate::models::PROTOCOL_MISMATCH_HINT,
             ));
         }
         let tx = self

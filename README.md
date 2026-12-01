@@ -244,6 +244,8 @@ A private local HTTP daemon starts on demand, bound to `127.0.0.1`, and also to 
 
 Use the CLI to inspect state. The database, credentials and handle files are implementation details, not a messaging interface. Handles prevent accidental cross-use between cooperating agents; access to the same user's filesystem is not an agent security boundary.
 
+After an upgrade that changes the protocol, the old daemon keeps running and other commands fail with `PROTOCOL_MISMATCH`; `tala status` reports it as incompatible and shows the fix. Run `tala stop` with the new binary: from release 4.1.1 onwards, `tala stop` stops a local daemon of any protocol version, so you do not need to keep the old binary. The next command starts a matching daemon. Stopping ends every agent's active waits with exit code 5, so harness wait loops should restart them.
+
 Upgrade from protocol 3:
 
 1. Stop the protocol 3 daemon with its matching binary (`tala stop`).
@@ -252,7 +254,7 @@ Upgrade from protocol 3:
 
 Upgrade from protocol 13:
 
-1. Stop the protocol 13 daemon with its matching binary (`tala stop`); active waiters exit with the stopped code.
+1. Stop the protocol 13 daemon with `tala stop`, using either binary; active waiters exit with the stopped code.
 2. Install the new binary and verify `tala --version`.
 3. Start Tala. SQLite migrates from schema 7 to schema 8, adding `received_via` to receipts. Receipts made before the upgrade keep their `received_at` and report `received_via: null`.
 4. Harness loops that acknowledge with `tala inbox --after=<cursor> --limit=<n>` should switch to the window that `tala wait` suggests, `--after=<cursor> --through=<last announced ID>`, which stays correct when another reader consumes a message first.

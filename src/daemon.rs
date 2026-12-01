@@ -148,7 +148,7 @@ pub async fn run() -> Result<()> {
             return Err(Failure::new(
                 "PROTOCOL_MISMATCH",
                 "An incompatible daemon already owns this Tala home",
-                "Stop it with its matching binary before upgrading.",
+                crate::models::PROTOCOL_MISMATCH_HINT,
             ));
         }
     }
