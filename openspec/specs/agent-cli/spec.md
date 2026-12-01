@@ -369,7 +369,7 @@ Human-readable output for direct sends and direct replies SHALL describe recipie
 - **AND** it does not read or create a local database
 
 ### Requirement: Status output is consistent across formats
-Status SHALL report selector, identity, project, and board high-water context consistently in JSON and human-readable output.
+Status SHALL report selector, identity, project, and board high-water context consistently in JSON and human-readable output. When status reports a daemon error, human-readable output SHALL show the error's message and hint as well as its code.
 
 #### Scenario: Human status shows context and availability
 - **WHEN** status runs with `--format=text`
@@ -380,6 +380,11 @@ Status SHALL report selector, identity, project, and board high-water context co
 - **WHEN** status reports `board_latest_id`
 - **THEN** the value is the latest message ID in the registered project's board at inspection time
 - **AND** reading it does not acknowledge a board message or persist a per-agent cursor
+
+#### Scenario: Incompatible daemon shows its fix
+- **WHEN** status finds a live local daemon with a different protocol version
+- **THEN** JSON output reports `compatible: false`, the CLI's `protocol_version`, the daemon's `daemon_protocol_version` and `fix: "tala stop"`
+- **AND** text output reports the daemon as incompatible, the protocol difference, and the instruction to run `tala stop` with the current binary
 
 ### Requirement: List recent threads from history
 The CLI SHALL allow `tala history` without a thread ID to list recent threads, while preserving `tala history <thread>` as the full thread reader. The list SHALL support a bounded `--limit` and a separate `--cursor`; the in-thread `--after` cursor SHALL remain exclusive to full thread reads.

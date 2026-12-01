@@ -417,9 +417,14 @@ pub async fn begin_wait() -> Result<u64> {
     Ok(generation)
 }
 
+/// Sends Stop to a specific daemon instance. The request carries the
+/// daemon's own protocol version, recorded in daemon.json, so this binary can
+/// stop a daemon started by an older or newer release. The Stop operation's
+/// wire encoding (`{"op":"stop"}` with no credential) is stable across
+/// protocol versions.
 async fn stop_instance(info: &DaemonInfo) -> Result<()> {
     let request = Rpc {
-        protocol_version: PROTOCOL_VERSION,
+        protocol_version: info.protocol_version,
         request_id: Uuid::new_v4().to_string(),
         credential: None,
         operation: Operation::Stop,
@@ -491,12 +496,10 @@ pub async fn stop_daemon() -> Result<Value> {
     }
     let stop_guard = stop_operation_lock().await?;
     if let Some(info) = daemon::read_info() {
-        match probe(&info).await {
-            Liveness::Live => {
-                compatible(info)?;
-            }
-            Liveness::Unreachable(reason) => return Err(unreachable(info.port, &reason)),
-            Liveness::Stale => {}
+        // A live daemon from another release is stopped like any other:
+        // stop_instance speaks the daemon's protocol version.
+        if let Liveness::Unreachable(reason) = probe(&info).await {
+            return Err(unreachable(info.port, &reason));
         }
     }
     let (_, target) = crate::lifecycle::accept_stop()?;
@@ -533,11 +536,12 @@ pub async fn stop_daemon() -> Result<Value> {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut stop_sent = false;
+    let mut stop_error = None;
     loop {
         if let Some(info) = daemon::read_info().filter(|info| info.instance == target) {
             match probe(&info).await {
                 Liveness::Live if !stop_sent => {
-                    let _ = stop_instance(&info).await;
+                    stop_error = stop_instance(&info).await.err();
                     stop_sent = true;
                 }
                 Liveness::Live | Liveness::Stale => {}
@@ -559,6 +563,13 @@ pub async fn stop_daemon() -> Result<Value> {
             return Ok(serde_json::json!({"stopped":true,"instance":target}));
         }
         if tokio::time::Instant::now() >= deadline {
+            if let Some(error) = stop_error {
+                return Err(Failure::new(
+                    "STOP_TIMEOUT",
+                    format!("Daemon refused Stop: {}", error.message),
+                    "Check tala status and daemon.log.",
+                ));
+            }
             return Err(Failure::new(
                 "STOP_TIMEOUT",
                 "Daemon has not completed shutdown",
@@ -577,7 +588,7 @@ fn compatible(i: DaemonInfo) -> Result<DaemonInfo> {
                 "Daemon protocol {} differs from CLI protocol {}",
                 i.protocol_version, PROTOCOL_VERSION
             ),
-            "Stop the old daemon with its matching binary, then retry.",
+            crate::models::PROTOCOL_MISMATCH_HINT,
         ));
     }
     Ok(i)

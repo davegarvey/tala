@@ -3591,6 +3591,12 @@ fn status_reports_an_incompatible_daemon_instead_of_failing() {
     server.join().unwrap();
     assert_eq!(status["compatible"], false);
     assert_eq!(status["error"]["code"], "PROTOCOL_MISMATCH");
+    assert_eq!(status["daemon_protocol_version"], 2);
+    assert_eq!(status["fix"], "tala stop");
+    assert!(status["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("Run `tala stop` with this tala binary"));
     assert_eq!(
         status["identity_context"]["context_source"],
         "local_database_snapshot"
@@ -3601,6 +3607,130 @@ fn status_reports_an_incompatible_daemon_instead_of_failing() {
         "incompatible-status"
     );
     std::fs::remove_file(h.home.join("daemon.json")).unwrap();
+}
+
+/// Fake daemon from an older release: answers health probes and records
+/// the RPC requests it receives, accepting Stop only at its own protocol.
+fn fake_old_daemon(
+    listener: std::net::TcpListener,
+    protocol: u64,
+    instance: &'static str,
+) -> std::thread::JoinHandle<Vec<Value>> {
+    use std::io::Read;
+    std::thread::spawn(move || {
+        let mut rpcs = Vec::new();
+        listener.set_nonblocking(false).unwrap();
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            let (head, body) = loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break (String::new(), String::new()),
+                    Ok(n) => request.extend_from_slice(&buffer[..n]),
+                }
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let head = text[..end].to_string();
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if text.len() >= end + 4 + length {
+                        break (head, text[end + 4..end + 4 + length].to_string());
+                    }
+                }
+            };
+            if head.is_empty() {
+                // The CLI opens a bare connection to classify the port.
+                continue;
+            }
+            let (status, reply, stop) = if head.starts_with("GET /health") {
+                (
+                    "200 OK",
+                    json!({"instance":instance,"protocol_version":protocol}),
+                    false,
+                )
+            } else {
+                let rpc: Value = serde_json::from_str(&body).unwrap();
+                rpcs.push(rpc.clone());
+                if rpc["protocol_version"] == protocol && rpc["operation"]["op"] == "stop" {
+                    ("200 OK", json!({"ok":true,"data":{}}), true)
+                } else {
+                    (
+                        "400 Bad Request",
+                        json!({"ok":false,"error":{"code":"PROTOCOL_MISMATCH",
+                            "message":"CLI and daemon protocol versions differ","hint":"old hint"}}),
+                        false,
+                    )
+                }
+            };
+            let reply = reply.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            if stop {
+                return rpcs;
+            }
+        }
+    })
+}
+
+#[test]
+fn stop_stops_a_daemon_from_an_older_release() {
+    use std::net::TcpListener;
+    let h = Harness::new();
+    std::fs::create_dir_all(&h.home).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        h.home.join("daemon.json"),
+        json!({"pid":42,"port":port,"protocol_version":13,"instance":"old"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        h.home.join("lifecycle.json"),
+        json!({"generation":1,"instance":"old"}).to_string(),
+    )
+    .unwrap();
+    let server = fake_old_daemon(listener, 13, "old");
+    // Ordinary commands refuse the old daemon and point at tala stop.
+    let o = h.raw(&h.a, None, &["status", "--format=text"]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("Daemon: running (incompatible)"), "{text}");
+    assert!(
+        text.contains("Problem: Daemon protocol 13 differs from CLI protocol"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Fix: Run `tala stop` with this tala binary"),
+        "{text}"
+    );
+    let stopped = h.ok(&h.a, None, &["stop"]);
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(stopped["instance"], "old");
+    let rpcs = server.join().unwrap();
+    assert_eq!(rpcs.len(), 1, "{rpcs:?}");
+    assert_eq!(rpcs[0]["protocol_version"], 13);
+    assert_eq!(rpcs[0]["operation"], json!({"op":"stop"}));
+    std::fs::remove_file(h.home.join("daemon.json")).ok();
+    // The next command starts a daemon that matches this binary.
+    let status = h.ok(&h.a, None, &["agents"]);
+    assert!(status["agents"].is_array());
+    let status = h.ok(&h.a, None, &["status"]);
+    assert_eq!(status["running"], true);
+    assert_ne!(status["compatible"], false);
+    h.ok(&h.a, None, &["stop"]);
 }
 
 #[test]

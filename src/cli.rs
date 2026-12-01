@@ -2089,6 +2089,8 @@ pub async fn run(cli: Cli) -> Result<Outcome> {
                     "running": true,
                     "compatible": false,
                     "protocol_version": PROTOCOL_VERSION,
+                    "daemon_protocol_version": daemon::read_info().map(|i| i.protocol_version),
+                    "fix": "tala stop",
                     "error": e,
                 }),
                 Err(e) if e.code == "DAEMON_UNREACHABLE" => json!({
@@ -2941,6 +2943,12 @@ fn render_status(data: &Value) {
     if let Some(error) = data["error"].as_object() {
         if let Some(code) = error.get("code").and_then(Value::as_str) {
             println!("Daemon diagnostic: {code}");
+        }
+        if let Some(message) = error.get("message").and_then(Value::as_str) {
+            println!("Problem: {}", escape_status_text(message));
+        }
+        if let Some(hint) = error.get("hint").and_then(Value::as_str) {
+            println!("Fix: {}", escape_status_text(hint));
         }
     }
 }

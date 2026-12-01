@@ -271,6 +271,11 @@ Error codes (retry class: safe | same_key | after_fix | never):\n",
     text
 }
 
+/// Recovery hint for a local daemon whose protocol differs from the CLI's.
+/// Any release can stop a daemon from another release, so the fix never
+/// depends on keeping the old binary.
+pub const PROTOCOL_MISMATCH_HINT: &str = "Run `tala stop` with this tala binary to stop the incompatible daemon, then retry; the next command starts a matching daemon. Stopping ends every agent's active waits.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Failure {
     pub code: String,
