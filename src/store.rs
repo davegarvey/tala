@@ -669,7 +669,7 @@ COMMIT;")?;
                 }
                 if !matches!(&rpc.operation, Operation::UpdatePurpose { .. }) {
                     tx.execute(
-                        "UPDATE agents SET last_seen=?, active=1 WHERE id=?",
+                        "UPDATE agents SET last_seen=? WHERE id=?",
                         params![now(), c.agent],
                     )?;
                 }
@@ -6077,6 +6077,8 @@ mod tests {
         // Acting again makes a time-dormant agent current; unregistered stays dormant.
         let aged = creds.iter().find(|c| c.agent == ids[1]).unwrap().clone();
         store.execute(&rpc(Operation::Whoami, Some(aged))).unwrap();
+        let gone = creds.iter().find(|c| c.agent == ids[3]).unwrap().clone();
+        store.execute(&rpc(Operation::Whoami, Some(gone))).unwrap();
         let current = list(&mut store, AgentFilter::Current, "", 50);
         assert_eq!(
             names(&current),
