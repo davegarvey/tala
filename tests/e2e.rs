@@ -40,6 +40,7 @@ impl Harness {
     fn command(&self, dir: &Path, agent: Option<&Ident>, args: &[&str]) -> Command {
         let mut c = Command::new(bin());
         c.env("TALA_HOME", &self.home)
+            .env("TALA_TEST_CLOCK", self.clock_file())
             .env_remove("TALA_AGENT")
             .env_remove("TALA_AGENT_FILE")
             .current_dir(dir);
@@ -48,6 +49,16 @@ impl Harness {
         }
         c.args(args);
         c
+    }
+    /// File that offsets the debug-build clock of this harness's CLI and
+    /// daemon. It lives beside, not inside, TALA_HOME so that tests which
+    /// require a fresh home are unaffected.
+    fn clock_file(&self) -> PathBuf {
+        self.home.with_extension("clock")
+    }
+    /// Moves this harness's Tala clock forward, replacing any earlier offset.
+    fn advance_clock(&self, seconds: i64) {
+        std::fs::write(self.clock_file(), seconds.to_string()).unwrap();
     }
     fn raw(&self, dir: &Path, agent: Option<&Ident>, args: &[&str]) -> Output {
         self.command(dir, agent, args).output().unwrap()
@@ -2435,7 +2446,7 @@ fn inactive_recipient_does_not_generate_overdue_event() {
             "send",
             "--to",
             &recipient.id,
-            "--delivery-overdue-after=4",
+            "--delivery-overdue-after=60",
             "queued",
         ],
     );
@@ -2450,14 +2461,13 @@ fn inactive_recipient_does_not_generate_overdue_event() {
         sent_while_inactive["recipient_presence"]["current_state"],
         "inactive"
     );
-    // created_at has whole-second resolution, so the deadline leaves room
-    // for unregister to finish before it passes; it then passes during the
-    // wait, while the recipient is inactive.
+    // The deadline passes only once the recipient is inactive.
+    h.advance_clock(120);
     let output = h
         .command(
             &h.a,
             Some(&sender),
-            &["wait", "--event-after=0", "--timeout=7"],
+            &["wait", "--event-after=0", "--timeout=1"],
         )
         .output()
         .unwrap();
